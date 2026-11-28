@@ -1,10 +1,11 @@
 /**
  * A preview's life in previews.ts, its pod faked: backend.ts is mocked (run hands back the fake pod's
  * address, remove records the name), and the fake pod is one Bun.serve answering the control port and
- * vite as the real ones do. Under test: Stop, and the reaper that stops a preview nobody uses.
+ * vite as the real ones do. Under test: Stop, the reaper that stops a preview nobody uses, and a start
+ * moving a project to the template's dependencies (a real `bun install`, from bun's cache or the registry).
  * mock.module holds for the whole `bun test` process: no other test file starts or stops a preview.
  */
-import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, mock, test } from 'bun:test'
 import { TMP } from './fixtures'
@@ -12,6 +13,8 @@ import { TMP } from './fixtures'
 const removed: string[] = []
 /** removeData fails, as a PVC delete the API refuses does. */
 let dataRefused = false
+/** The preview image's ab.lock label, as podman reads it: '' is an image with none, which is not asked more. */
+let builtFrom = ''
 const pod = Bun.serve({
   port: 0,
   hostname: '127.0.0.1',
@@ -27,6 +30,7 @@ const address = `http://127.0.0.1:${pod.port}`
 mock.module('../server/backend', () => ({
   INSTANCE: 'unit',
   backend: {
+    imageLock: async () => builtFrom,
     run: async () => ({ vite: address, control: address }),
     remove: async (name: string) => void removed.push(name),
     removeAll: async () => {},
@@ -40,6 +44,7 @@ mock.module('../server/backend', () => ({
   },
 }))
 const { addressOf, deleteProject, projectOf, reapIdle, startPreview } = await import('../server/previews')
+const { COMMIT, checkpoint, noteOutsideEdits } = await import('../server/git')
 const { websocket } = await import('../server/dispatch')
 const { app } = await import('../server/routes')
 const { claimed } = await import('../server/agent')
@@ -114,4 +119,72 @@ test("a delete whose database volume can't be removed keeps the project: nothing
   expect(existsSync(join(TMP, slug, 'package.json'))).toBe(true)
   await deleteProject(slug) // and the retry goes through
   expect(existsSync(join(TMP, slug))).toBe(false)
+})
+
+// ── a project follows the template's dependencies ──────────────────────────
+const TEMPLATE = join(import.meta.dir, '..', 'template')
+/** The template's package.json and bun.lock from 2026-09-19 to v0.27.1: what every project made then carries. */
+const OLD = join(import.meta.dir, 'fixtures', 'template-2026-09-19')
+const git = (dir: string, ...a: string[]) => Bun.spawnSync(['git', ...a], { cwd: dir }).stdout.toString().trim()
+
+/** A project made from the old template, its node_modules installed from the old lock, as createProject left it. */
+async function oldProject(slug: string, manifest = readFileSync(join(OLD, 'package.json'), 'utf8')): Promise<string> {
+  const dir = join(TMP, slug)
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  writeFileSync(join(dir, 'package.json'), manifest)
+  copyFileSync(join(OLD, 'bun.lock'), join(dir, 'bun.lock'))
+  copyFileSync(join(TEMPLATE, '.gitignore'), join(dir, '.gitignore'))
+  writeFileSync(join(dir, 'src', 'Home.tsx'), 'export default () => <h1>the app</h1>\n')
+  Bun.spawnSync(['git', 'init', '-q'], { cwd: dir })
+  await checkpoint(dir, COMMIT.scaffold)
+  return dir
+}
+
+test("a start moves a project made from an older template to the template's dependencies, in a commit of its own", async () => {
+  // Its own name and a script of its own: only the two dependency fields are the template's to set.
+  const mine = { ...JSON.parse(readFileSync(join(OLD, 'package.json'), 'utf8')), name: 'tip-splitter' }
+  mine.scripts.lint = 'echo none'
+  const dir = await oldProject('old-template', `${JSON.stringify(mine, null, 2)}\n`)
+  expect(Bun.spawnSync([process.execPath, 'install', '--frozen-lockfile'], { cwd: dir }).exitCode).toBe(0)
+  const installed = () => JSON.parse(readFileSync(join(dir, 'node_modules/typescript/package.json'), 'utf8')).version
+  const template = JSON.parse(readFileSync(join(TEMPLATE, 'package.json'), 'utf8'))
+  expect(installed()).not.toBe(template.devDependencies.typescript)
+  // A write of a turn in flight (check_app starts a preview mid-turn): not the move's to commit.
+  writeFileSync(join(dir, 'src', 'Home.tsx'), 'export default () => <h1>half written</h1>\n')
+
+  expect((await startPreview('old-template', false)).running).toBe(true)
+
+  const moved = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+  expect(readFileSync(join(dir, 'bun.lock'), 'utf8')).toBe(readFileSync(join(TEMPLATE, 'bun.lock'), 'utf8'))
+  expect(moved).toEqual({ ...mine, dependencies: template.dependencies, devDependencies: template.devDependencies })
+  expect(installed()).toBe(template.devDependencies.typescript)
+  expect(git(dir, 'log', '-1', '--format=%s')).toBe('template: dependencies updated')
+  expect(git(dir, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort()).toEqual(['bun.lock', 'package.json'])
+  expect(git(dir, 'status', '--porcelain', '--', 'src', 'package.json', 'bun.lock')).toBe('M src/Home.tsx')
+  // The next turn is told of package.json's versions, and not handed the lock to read.
+  const note = (await noteOutsideEdits(dir)) ?? ''
+  expect(note).toContain(`+    "typescript": "${template.devDependencies.typescript}"`)
+  expect(note).not.toContain('bun.lock')
+  // And the next start has nothing to move.
+  await app.request('/api/projects/old-template/stop', { method: 'POST' })
+  expect((await startPreview('old-template', false)).running).toBe(true)
+  expect(git(dir, 'log', '--format=%s').split('\n').filter((s) => s.startsWith('template: '))).toHaveLength(1)
+}, 120_000)
+
+test('a project that cannot be moved is refused, its two files as they were', async () => {
+  const dir = await oldProject('not-movable', '{ not json')
+  await expect(startPreview('not-movable', false)).rejects.toThrow("could not be moved to the template's dependencies")
+  expect(readFileSync(join(dir, 'package.json'), 'utf8')).toBe('{ not json')
+  expect(readFileSync(join(dir, 'bun.lock'), 'utf8')).toBe(readFileSync(join(OLD, 'bun.lock'), 'utf8'))
+  expect(git(dir, 'status', '--porcelain')).toBe('')
+  expect((await projectOf('not-movable')).running).toBe(false)
+})
+
+test('a preview image built from another lock is refused before anything is moved', async () => {
+  const dir = await oldProject('stale-image')
+  builtFrom = 'the sha256 of another lock'
+  await expect(startPreview('stale-image', false)).rejects.toThrow('was built from another template/bun.lock')
+  builtFrom = ''
+  expect(readFileSync(join(dir, 'bun.lock'), 'utf8')).toBe(readFileSync(join(OLD, 'bun.lock'), 'utf8'))
+  expect(git(dir, 'log', '-1', '--format=%s')).toBe('scaffold')
 })

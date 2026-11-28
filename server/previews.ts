@@ -3,7 +3,7 @@ import { cp, link, mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/p
 import { dirname, join } from 'node:path'
 import { type Address, INSTANCE, backend } from './backend'
 import { holdLine } from './line'
-import { POD_YAML, SERVICES, type Service, podSpec } from './pod'
+import { POD_YAML, PREVIEW_IMAGE, SERVICES, type Service, podSpec } from './pod'
 import { type Sync, startSync } from './sync'
 import { screenshot } from './shots'
 import { slugify } from '../shared/slug'
@@ -27,7 +27,7 @@ const TEMPLATE = join(import.meta.dir, '..', 'template')
 const PREVIEW_DOMAIN = Bun.env.AB_PREVIEW_DOMAIN ?? ''
 const START_TIMEOUT_MS = 30_000
 /** The preview image carries the template's node_modules (deploy/preview.Dockerfile): a project runs
- *  in it only with the template's lockfile. */
+ *  in it only with the template's lockfile, which followTemplate() moves it to. */
 const TEMPLATE_LOCK = join(TEMPLATE, 'bun.lock')
 /** Frames are cheap, not free. The commit outlives its picture; see pruneFrames(). */
 const KEEP_FRAMES = 40
@@ -285,7 +285,7 @@ const podName = (slug: string) => `ab-${INSTANCE}-${slug}`
 
 async function launch(slug: string, shoot: boolean): Promise<Project> {
   const dir = await requireProject(slug)
-  await sameLock(dir)
+  await followTemplate(dir)
   const name = podName(slug)
   const startedAt = new Date().toISOString()
   const meta = await readMeta(slug)
@@ -351,14 +351,45 @@ async function dataIdOf(slug: string, meta: Meta): Promise<string> {
   return dataId
 }
 
-/** A project whose lockfile is not the template's would run against packages it did not pin. */
-async function sameLock(dir: string): Promise<void> {
-  const hash = async (file: string) => new Bun.CryptoHasher('sha256').update(await Bun.file(file).arrayBuffer()).digest('hex')
-  const ours = await hash(join(dir, 'bun.lock')).catch(() => 'missing')
-  if (ours !== (await hash(TEMPLATE_LOCK))) {
-    throw new HttpError(409, "this project's bun.lock is not the template's: the preview image carries the template's node_modules, so it can't run this app")
+/**
+ * A project runs on the preview image's node_modules, which are the template's: whatever its own
+ * package.json names, those are the packages it gets. So one whose bun.lock is not the template's — made
+ * before the template's dependencies last moved, or put back there by a restore — is moved to it before it
+ * starts: package.json's dependencies and devDependencies become the template's (its name and scripts
+ * stay), bun.lock becomes the template's, the node_modules its tsc runs from (pilot.ts) are installed
+ * again, and the two files are a commit of their own, which a start in the middle of a turn keeps out of
+ * the turn's. One that cannot be moved is refused, its two files as they were: it would run against
+ * packages it did not pin.
+ *
+ * The image is asked first, where it can be (podman's): one built from another lock would be the same
+ * mismatch from the other side, and the project would have been moved for nothing.
+ */
+async function followTemplate(dir: string): Promise<void> {
+  const template = await Bun.file(TEMPLATE_LOCK).text()
+  const built = await backend.imageLock?.(PREVIEW_IMAGE)
+  if (built && built !== sha256(template)) {
+    throw new HttpError(409, `the preview image ${PREVIEW_IMAGE} was built from another template/bun.lock: build it again (README, the preview image)`)
   }
+  const lock = join(dir, 'bun.lock')
+  const manifest = join(dir, 'package.json')
+  const ours = await Bun.file(lock).text().catch(() => null)
+  if (ours === template) return
+  const before = await Bun.file(manifest).text()
+  try {
+    const { dependencies, devDependencies } = await Bun.file(join(TEMPLATE, 'package.json')).json()
+    await Bun.write(manifest, `${JSON.stringify({ ...JSON.parse(before), dependencies, devDependencies }, null, 2)}\n`)
+    await Bun.write(lock, template)
+    await run([process.execPath, 'install', '--frozen-lockfile'], dir)
+  } catch (e) {
+    await Bun.write(manifest, before)
+    if (ours === null) await rm(lock, { force: true })
+    else await Bun.write(lock, ours)
+    throw new HttpError(409, `this project could not be moved to the template's dependencies, which the preview image carries: ${(e as Error).message}`)
+  }
+  await checkpoint(dir, `${COMMIT.template}dependencies updated`, (p) => p === 'package.json' || p === 'bun.lock')
 }
+
+const sha256 = (text: string) => new Bun.CryptoHasher('sha256').update(text).digest('hex')
 
 /** Until `url` answers — any status — or the pod's container ends, or START_TIMEOUT_MS. */
 async function answers(url: string, exited: Promise<void>): Promise<void> {

@@ -1,0 +1,32 @@
+[Unit]
+Description=apps-builder (dev) — the working tree, served at apps-builder.dev.example.net
+After=network-online.target
+Wants=network-online.target
+
+# Retry forever. systemd's default limiter (5 starts / 10s) turns a fast-crashing
+# service into a PERMANENT outage — see headscale, 2026-08-13.
+StartLimitIntervalSec=0
+
+# Alert to ntfy on infra02 when this unit fails.
+OnFailure=notify-failure@%n.service
+
+[Service]
+# The working tree itself — that IS the deliverable here, no release symlink.
+# On dc0 since 2026-11-24 (moved from the dev server, where code-server shared this tree; there is
+# no code-server here): the branch checked out in ~/Codes/apps-builder is what dev serves.
+WorkingDirectory=%h/Codes/apps-builder
+
+# No EnvironmentFile on purpose: bun auto-loads ./.env, and vite.config.ts calls
+# loadEnv() to read the same file itself. Adding one here would be a third copy
+# of the truth and the one most likely to drift.
+Environment=PATH=%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.bun/bin/bun run dev
+Restart=always
+RestartSec=10
+
+# `bun run dev` is `trap 'kill 0' EXIT; bun --watch server/api.ts & vite`, and
+# per-project preview vites are spawned as children. The default control-group
+# kill takes the whole tree down. Do not set KillMode=process.
+
+[Install]
+WantedBy=default.target

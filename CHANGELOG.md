@@ -15,6 +15,25 @@ is reserved for 1.0. Format follows [Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+## [0.28.0] — 2026-11-26
+
+### Changed
+
+- **The apps it generates are built from up-to-date libraries**: React 19.3.1, react-router 7.18.7,
+  TanStack Query 5.108, Tailwind 4.3.5, Vite 8.4 and TypeScript 7, which checks an app's types several
+  times faster. A new app starts on them.
+- **An app made before follows.** The first time its preview starts, it is moved to the same libraries:
+  History shows it as "template: dependencies updated", a version like any other. Until now an app whose
+  libraries were not the current ones was refused at start.
+
+## [0.27.1] — 2026-11-26
+
+### Changed
+
+- **apps-builder's own libraries are up to date.** Nothing to see: the editor, the server, the agent's
+  loop and the browser the agent looks through all run on their latest versions. The apps it generates
+  are built from the same libraries as before.
+
 ## [0.27.0] — 2026-10-23
 
 ### Added

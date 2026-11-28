@@ -614,22 +614,46 @@ export default {
   })
   check(unknown.status === 503, `unknown slug -> ${unknown.status}`)
 
-  // ── the preview image's node_modules: a project must carry the template's lockfile ─────
-  // Its node_modules is the image's (deploy/preview.Dockerfile), installed from the template's lock: a
-  // project whose bun.lock differs would run against packages it did not pin, so it is refused, saying why.
+  // ── the preview image's node_modules: a project follows the template's dependencies ─────
+  // Its node_modules is the image's (deploy/preview.Dockerfile), installed from the template's lock. A
+  // project made from an older template is moved to that lock when it starts, in a commit of its own
+  // (followTemplate in previews.ts), and runs: here one put back on the template of 2026-09-19, the lock
+  // every project made before 2026-11-26 carries, its node_modules installed from it as they were.
   const locked = 'lock-check'
+  const lockedDir = join(PROJECTS, locked)
+  const oldTemplate = join(import.meta.dir, '..', 'test', 'fixtures', 'template-2026-09-19')
+  const templateDir = join(import.meta.dir, '..', 'template')
   await post(`http://127.0.0.1:${PORT}/api/projects`, { name: 'Lock Check' })
-  const lockedPod = (await specOf(locked)).metadata.name
-  await Bun.write(join(PROJECTS, locked, 'bun.lock'), `${await Bun.file(join(PROJECTS, locked, 'bun.lock')).text()}\n`)
-  Bun.spawnSync(['podman', 'pod', 'rm', '--force', lockedPod])
-  await until(
-    async () => !((await (await fetch(`http://127.0.0.1:${PORT}/api/projects`)).json()) as { slug: string; running: boolean }[]).find((p) => p.slug === locked)?.running,
-    10_000,
-    'lock-check stopped',
+  await fetch(`http://127.0.0.1:${PORT}/api/projects/${locked}/stop`, { method: 'POST' })
+  for (const f of ['package.json', 'bun.lock']) await Bun.write(join(lockedDir, f), Bun.file(join(oldTemplate, f)))
+  Bun.spawnSync([process.execPath, 'install', '--frozen-lockfile'], { cwd: lockedDir })
+  Bun.spawnSync(['git', '-c', 'user.name=check', '-c', 'user.email=check@localhost', 'commit', '-qam', 'edit: the older template'], { cwd: lockedDir })
+  const tsOf = async (dir: string) => ((await Bun.file(join(dir, 'node_modules/typescript/package.json')).json()) as { version: string }).version
+  const tsNow = ((await Bun.file(join(templateDir, 'package.json')).json()) as { devDependencies: { typescript: string } }).devDependencies.typescript
+  const tsBefore = await tsOf(lockedDir)
+  const movedStart = await fetch(`http://127.0.0.1:${PORT}/api/projects/${locked}/start`, { method: 'POST' })
+  const movedProject = (await movedStart.json()) as { running?: boolean; error?: string }
+  check(movedStart.status === 200 && movedProject.running === true, `a project made from an older template starts -> ${movedStart.status} ${movedProject.error ?? ''}`)
+  const sameAsTemplate = async (f: string) => (await Bun.file(join(lockedDir, f)).text()) === (await Bun.file(join(templateDir, f)).text())
+  check((await sameAsTemplate('bun.lock')) && (await sameAsTemplate('package.json')), "moved: its bun.lock and its package.json's dependencies are the template's")
+  check(
+    (await git(['log', '-1', '--format=%s'], locked)) === 'template: dependencies updated' &&
+      (await git(['show', '--name-only', '--format=', 'HEAD'], locked)) === 'bun.lock\npackage.json',
+    `moved: in a commit of its own, of those two files -> ${await git(['log', '-1', '--format=%s'], locked)}`,
   )
+  check(tsBefore !== tsNow && (await tsOf(lockedDir)) === tsNow, `moved: its node_modules, which check_app's tsc runs from, are the template's -> typescript ${tsBefore} to ${await tsOf(lockedDir)}`)
+  const movedPage = await fetch(`http://127.0.0.1:${PREVIEW_PORT}/src/main.tsx`, { headers: { host: `${locked}.preview.localhost` } })
+  check(movedPage.ok && (await movedPage.text()).includes('react-router-dom'), `moved: its preview serves the app from the image's packages -> ${movedPage.status}`)
+  // What cannot be moved is refused, saying why, its files as they were.
+  await fetch(`http://127.0.0.1:${PORT}/api/projects/${locked}/stop`, { method: 'POST' })
+  await Bun.write(join(lockedDir, 'bun.lock'), Bun.file(join(oldTemplate, 'bun.lock')))
+  await Bun.write(join(lockedDir, 'package.json'), '{ not json')
   const refusedStart = await fetch(`http://127.0.0.1:${PORT}/api/projects/${locked}/start`, { method: 'POST' })
   const refusedWhy = await refusedStart.text()
-  check(refusedStart.status === 409 && refusedWhy.includes('bun.lock'), `a project whose bun.lock is not the template's is refused at start -> ${refusedStart.status} ${refusedWhy.slice(0, 120)}`)
+  check(
+    refusedStart.status === 409 && refusedWhy.includes("could not be moved to the template's dependencies") && (await Bun.file(join(lockedDir, 'package.json')).text()) === '{ not json',
+    `a project that cannot be moved is refused at start, its files as they were -> ${refusedStart.status} ${refusedWhy.slice(0, 120)}`,
+  )
   await fetch(`http://127.0.0.1:${PORT}/api/projects/${locked}`, { method: 'DELETE' })
 
   // ── /_ab/fetch: the preview's way out to other sites ─────────────────────

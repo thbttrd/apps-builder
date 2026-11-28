@@ -68,6 +68,12 @@ export const COMMIT = {
    * turn's outside-edits note starts after it: the model is told what it did in a ◆ note instead.
    */
   design: 'design: ',
+  /**
+   * The commit that moves a project to the template's dependencies (previews.ts, followTemplate):
+   * package.json and bun.lock, nothing else. Nothing reads it back: History lists it as what it is, and
+   * the next turn's outside-edits note carries package.json's new versions (never the lock's).
+   */
+  template: 'template: ',
 } as const
 
 /** The template's "/" page, and the router that puts it there. */
@@ -317,9 +323,12 @@ export async function noteOutsideEdits(dir: string): Promise<string | null> {
       )
     ).trim()
     if (!anchor) return null
-    const names = (await capture(['git', 'diff', '--name-status', anchor, 'HEAD', ...SOURCE], dir)).trim()
+    // Not the lockfile: the model can install nothing, and a move to the template's dependencies
+    // (followTemplate in previews.ts) would make every such note "too long, read the files".
+    const noted = [...SOURCE, ':(exclude)bun.lock']
+    const names = (await capture(['git', 'diff', '--name-status', anchor, 'HEAD', ...noted], dir)).trim()
     if (!names) return null
-    const diff = await capture(['git', 'diff', '--no-color', '-U2', anchor, 'HEAD', ...SOURCE], dir)
+    const diff = await capture(['git', 'diff', '--no-color', '-U2', anchor, 'HEAD', ...noted], dir)
     return (
       `✎ These files were changed outside this chat since your last turn — by hand in the code ` +
       `pane or by another editor. Your memory of them is out of date; read a file before ` +

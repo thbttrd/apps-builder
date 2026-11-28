@@ -16,7 +16,7 @@ import { join } from 'node:path'
 
 export const POD_YAML = join('.apps-builder', 'pod.yaml')
 /** node + the template's node_modules + the preview scripts (deploy/preview.Dockerfile). */
-const IMAGE = Bun.env.AB_PREVIEW_IMAGE ?? 'localhost/apps-builder-preview:dev'
+export const PREVIEW_IMAGE = Bun.env.AB_PREVIEW_IMAGE ?? 'localhost/apps-builder-preview:dev'
 /** Inside the pod: vite, and the control port (preview-control.mjs). */
 export const VITE_PORT = 5173
 export const CONTROL_PORT = 5174
@@ -102,7 +102,7 @@ export function podSpec(
       containers: [
         {
           name: 'preview',
-          image: IMAGE,
+          image: PREVIEW_IMAGE,
           imagePullPolicy: 'IfNotPresent',
           command: ['node', '/ab/preview-vite.mjs'],
           workingDir: '/app',

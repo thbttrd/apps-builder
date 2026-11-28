@@ -11,9 +11,9 @@ import { chromePath } from './shots'
  * compile overlay, then crash, then the aria tree. Pixels only when the model asks for a look,
  * and then as words: the screenshot goes to a describer (Seer), never to the model.
  *
- * playwright-core pinned to 1.63.0 because that is the release built against
- * chromium_headless_shell-1243, the one in ~/.cache/ms-playwright. The executable is
- * still passed explicitly: it never downloads anything.
+ * playwright-core pinned to 1.65.1, the release built against chromium_headless_shell-1255:
+ * that build has to be in ~/.cache/ms-playwright (shots.ts takes the newest one there). The
+ * executable is still passed explicitly: it never downloads anything.
  */
 
 /** Past this the snapshot is a page of noise the model pays for on every later step. */

@@ -154,8 +154,9 @@ test('labels', async () => {
 
 test("check_app says why the preview could not be started: the person may have to act (the quota's 503)", async () => {
   const dir = join(TMP, 'unstartable')
-  await Bun.write(join(dir, 'package.json'), '{}')
+  // Neither the template's lock nor a package.json that can be moved to it (followTemplate in previews.ts).
+  await Bun.write(join(dir, 'package.json'), '{ not json')
   await Bun.write(join(dir, 'bun.lock'), 'not the template lock')
   const report = await tools('unstartable', dir).check_app.execute!({ path: '/', viewport: 'desktop', steps: [] }, { toolCallId: 'c', messages: [] } as never)
-  check(String(report).includes("bun.lock is not the template's"), `check_app's report names the refusal -> ${report}`)
+  check(String(report).includes("could not be moved to the template's dependencies"), `check_app's report names the refusal -> ${report}`)
 })

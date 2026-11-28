@@ -14,6 +14,9 @@ import { PROJECTS_DIR } from './project'
 export type Address = { vite: string; control: string }
 
 export type Backend = {
+  /** The template lock a preview image was built from, its `ab.lock` label (deploy/preview.Dockerfile), or ''
+   *  when it has none. Podman's alone: the cluster's image is built and pinned with the server's, by one script. */
+  imageLock?(image: string): Promise<string>
   /** Resolves once the pod is created and has an address, not once it answers: the caller waits for that. */
   run(spec: Pod): Promise<Address>
   /** Stops and removes one pod; quiet when it is already gone. Resolves once it is. */

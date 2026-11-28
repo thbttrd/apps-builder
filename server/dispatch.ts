@@ -36,7 +36,7 @@ function withoutPreviewCookie(cookie: string): string {
     .join('; ')
 }
 
-preview.all('*', (c) => {
+preview.all('*', (c): Response | Promise<Response> => {
   // The dispatcher asks for the cookie itself, as forwardAuth's /_ab/auth does: on the cluster nothing
   // in front of it does. 401, never a page, without it.
   if (!matches(getCookie(c, 'ab_preview'), PREVIEW_SECRET)) return c.body(null, 401)
@@ -71,7 +71,7 @@ export type HmrPipe = {
   protocol: string
   upstream?: WebSocket
   /** Frames that arrived before vite's socket opened. Dropping them loses HMR events. */
-  queue: (string | Buffer)[]
+  queue: (string | Buffer<ArrayBuffer>)[]
 }
 
 /** A request gate() let through: a preview's page, or its HMR socket handed to `websocket`. */

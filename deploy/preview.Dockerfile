@@ -1,7 +1,8 @@
 # A preview's image: node, the template's node_modules, and apps-builder's preview
 # scripts. A preview's /app starts empty and apps-builder pushes the project's source into it; node_modules
-# is this image's (preview-vite.mjs links it), so every project must carry the template's lockfile (the
-# ab.lock label is its sha256). Build from the repo root: deploy/build-images.sh, or
+# is this image's (preview-vite.mjs links it), so a project runs on the template's lockfile: apps-builder
+# moves it there at start (followTemplate in previews.ts), and under podman refuses an image whose ab.lock
+# label, that lock's sha256, is another's. Build from the repo root: deploy/build-images.sh, or
 #   podman build -f deploy/preview.Dockerfile --build-arg AB_LOCK=$(sha256sum template/bun.lock | cut -d' ' -f1) .
 # Read-only at runtime: vite's cache goes to /tmp (an emptyDir), nothing is written under /ab.
 

@@ -41,6 +41,11 @@ export function makePodman(instance: string, dataRoot: string): Backend {
       return { vite: `http://127.0.0.1:${vite}`, control: `http://127.0.0.1:${control}` }
     },
 
+    async imageLock(image) {
+      const inspect = Bun.spawn(['podman', 'image', 'inspect', '--format', '{{index .Labels "ab.lock"}}', image], { stdout: 'pipe', stderr: 'ignore' })
+      return (await new Response(inspect.stdout).text()).trim()
+    },
+
     async remove(name) {
       await podman(['pod', 'rm', '--force', '--ignore', '--time', '2', name], true)
       await podman(['volume', 'rm', '--force', appVolume(name)], true)
