@@ -11,6 +11,8 @@ export type Model = {
   /** $ per million tokens; negative for routers, whose price depends on where they route. */
   prompt: number
   completion: number
+  /** $ per million input tokens read from the provider's cache, where the catalog says. */
+  cacheRead?: number
   image: boolean
   /** Request parameters at least one of its providers honours. */
   supported: Set<string>
@@ -31,7 +33,7 @@ export type Model = {
 type Raw = {
   id: string
   context_length: number
-  pricing: { prompt: string; completion: string }
+  pricing: { prompt: string; completion: string; input_cache_read?: string }
   architecture: { input_modalities: string[] }
   supported_parameters?: string[]
   default_parameters?: Record<string, number | null> | null
@@ -61,6 +63,7 @@ export function catalog(): Promise<Model[]> {
           ctx: m.context_length,
           prompt: Number(m.pricing.prompt) * 1e6,
           completion: Number(m.pricing.completion) * 1e6,
+          ...(m.pricing.input_cache_read !== undefined && { cacheRead: Number(m.pricing.input_cache_read) * 1e6 }),
           image: m.architecture.input_modalities.includes('image'),
           supported: new Set(m.supported_parameters),
           maxOut: m.top_provider?.max_completion_tokens ?? null,
@@ -130,10 +133,11 @@ export async function thinkingWindow(
  * The effort a step of the plan is built at (buildEffort), for the project's Thinking or, when
  * it has none, what the model does unasked — defaultEffort's, not the catalog's raw
  * default_effort: Opus 4.6–4.8 list 'high' there with reasoning off by default, and building
- * at 'medium' switched on a reasoning the panel said was off.
+ * at 'medium' switched on a reasoning the panel said was off. None, so the build goes out as
+ * planned, when the project builds at the planned effort (`planned`, More › Harness, #112).
  */
-export function buildEffortOf(m: Model | undefined, effort: Thinking | undefined): Effort | undefined {
-  return buildEffort(effort ?? (m && defaultEffort(m)), m ? effortsOf(m) : [])
+export function buildEffortOf(m: Model | undefined, effort: Thinking | undefined, planned = false): Effort | undefined {
+  return planned ? undefined : buildEffort(effort ?? (m && defaultEffort(m)), m ? effortsOf(m) : [])
 }
 
 /**

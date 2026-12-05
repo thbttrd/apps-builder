@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import Activity from './Activity'
 import Ask from './Ask'
-import type { ExampleId, Project } from './api'
+import { DEFAULT_BUDGET } from '../shared/settings'
+import { GO_ON, isBuildStop } from '../shared/build'
+import type { Credit, ExampleId, Project } from './api'
 import { Steps } from './Artefacts'
 import { DesignPicker, DocCard, useArtefacts } from './Designs'
 import { load, send, setDraft, stop } from './chatStore'
 import { useChat } from './hooks'
 import { SendIcon, StopIcon } from './icons'
+import LowCredit from './LowCredit'
 import Note from './Note'
 import { type Pin, hold, repin, settle } from './pin'
 import Thinking from './Thinking'
@@ -14,10 +17,13 @@ import { ToolRow, WriteRow } from './ToolRow'
 
 export default function Chat({
   project,
+  credit,
   onView,
   onRead,
 }: {
   project: Project
+  /** The credit left on OpenRouter: a line above the composer while it is less than one message may spend. */
+  credit: Credit | null
   /** Opens a design example full size, in Artefacts. */
   onView: (id: ExampleId) => void
   /** Opens DESIGN.md, in Artefacts. */
@@ -144,7 +150,20 @@ export default function Chat({
             const live = attached && i === turns.length - 1 ? activity : null
             // By the turn, not its place: a reload can drop turns above it (see Turn).
             return t.role === 'user' && t.note ? (
-              <Note key={t.id} text={t.text} settle={settleChat} />
+              <div key={t.id} className="space-y-2">
+                <Note text={t.text} settle={settleChat} />
+                {/* A build its money stopped mid-plan (shared/build.ts): one press carries on, while
+                    the note is the newest thing in the chat. The next turn takes it away. */}
+                {isBuildStop(t.text) && i === turns.length - 1 && !busy && ready && (
+                  <button
+                    type="button"
+                    className="min-h-11 rounded-full bg-ink px-4 text-sm font-medium text-paper md:min-h-9"
+                    onClick={() => submit(GO_ON)}
+                  >
+                    Go on
+                  </button>
+                )}
+              </div>
             ) : t.role === 'user' ? (
               /* Yours in a bubble on the right; the model's as plain text, the way Lovable
                  sets a reply — at 16 px across the column, prose reads as prose, and the grey
@@ -230,6 +249,10 @@ export default function Chat({
           setDraft(slug, '')
         }}
       >
+        {/* At every width: the composer has the room the bar lacks. It follows the project's
+            spend per message as the listing does, so a change in More › Harness moves it at
+            once. Its coming and going resizes the scroller, which holds the chat if it follows. */}
+        <LowCredit credit={credit} budget={project.budget ?? DEFAULT_BUDGET} className="mx-auto mb-2 max-w-3xl" />
         <div className="mx-auto flex max-w-3xl items-end gap-2 rounded-2xl border border-current/15 p-1.5 focus-within:border-current/40">
           <textarea
             className="min-w-0 flex-1 resize-none bg-transparent px-2.5 py-1.5 text-base leading-6 outline-none"

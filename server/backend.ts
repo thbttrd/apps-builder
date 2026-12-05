@@ -33,8 +33,12 @@ export type Backend = {
   renameData(from: string, to: string): Promise<void>
 }
 
-/** Which apps-builder a pod is: dev, staging and the check suite share one podman. */
-export const INSTANCE = Bun.hash(PROJECTS_DIR).toString(36).slice(0, 6)
+/** Which apps-builder a projects directory makes: its pods, volumes and networks are named ab-<id>-<slug>.
+ *  scripts/instance.ts reads it too, to find what an issue's instance left. */
+export const instanceId = (projectsDir: string) => Bun.hash(projectsDir).toString(36).slice(0, 6)
+
+/** Which apps-builder a pod is: dev, staging, the check suite and the issues' instances share one podman. */
+export const INSTANCE = instanceId(PROJECTS_DIR)
 
 /** The pod's own service-account mount (the cluster's apps-builder container). */
 const SA = '/var/run/secrets/kubernetes.io/serviceaccount'

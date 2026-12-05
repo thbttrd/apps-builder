@@ -44,8 +44,9 @@ export type ChatEvent =
    * window). Folded per `fresh`, it is what chat.json stores for each step. See traceOf.
    */
   | ({ type: 'thought' } & Thought)
-  /** The project's tally, once a step's or a look's cost is in it (see `book` in chat()). */
-  | { type: 'spent'; usd: number }
+  /** The project's tally, once a step's or a look's cost is in it (see `book` in chat()); `build`,
+   *  what the build has spent of its ceiling, when the turn is one of its messages (build.ts). */
+  | { type: 'spent'; usd: number; build?: number }
   | { type: 'done'; usage: Usage; cost: number; usd: number; model: string; aborted: boolean }
   | { type: 'error'; message: string }
 

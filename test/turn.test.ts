@@ -16,7 +16,9 @@ import { costOf } from '../server/model'
 import { readMeta } from '../server/project'
 import { tools } from '../server/tools'
 import { toTurns } from '../src/turns'
-import { TMP, check, noteOf, relayed, usage } from './fixtures'
+import { WRAP_UP, closer } from '../server/plan'
+import { isBuildStop } from '../shared/build'
+import { type Answer, TMP, check, noteOf, planOf, relayed, routed, scratch, usage, writing } from './fixtures'
 
 /** A step that calls a tool and costs $0.30, as OpenRouter reports a cost. */
 let paidN = 0
@@ -332,4 +334,131 @@ test("a card's answer to a question no longer open is refused, before anything i
     globalThis.fetch = real
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+// ── a build its money stops mid-plan (#112, contract 1) ────────────────────
+
+/**
+ * A project with a five-step plan, step 1 in progress, at $1 a message under gate 'plan', or with
+ * no plan; its turn through chat() itself, closer and all, each request answered by the next of
+ * `replies` at $0.30.
+ */
+async function buildTurn(slug: string, replies: Answer[], withPlan = true) {
+  await scratch(slug, {
+    '.apps-builder/project.json': { budget: 1, gate: 'plan' },
+    ...(withPlan && { '.apps-builder/plan.json': planOf('doing', 'pending', 'pending', 'pending', 'pending') }),
+  })
+  return routed(slug, 'Build it', (_, n) => replies[n] ?? { text: 'out of script' })
+}
+
+const write = writing
+const stepOneDone = { name: 'update_plan', args: planOf('done', 'pending', 'pending', 'pending', 'pending') }
+const wrapsIn = (body: { messages: { content: unknown }[] }) => body.messages.filter((m) => typeof m.content === 'string' && m.content.includes(WRAP_UP.trim())).length
+
+test('a turn near its budget mid-plan is told to close: $0.30 requests against $1, the fourth request carries the wrap-up, and the turn ends on its own words', async () => {
+  const { dir, bodies, events, stored, lines } = await buildTurn('close-check', [
+    write(1),
+    write(2),
+    write(3),
+    { calls: [stepOneDone] },
+    { text: 'The stage is built. Faces, outfits, the card and saving are left.' },
+  ])
+  const told = bodies[3]?.messages.at(-1)
+  check(
+    bodies.length === 5 && bodies.slice(0, 3).every((b) => wrapsIn(b) === 0) && told?.role === 'tool' && String(told.content).endsWith(WRAP_UP),
+    `close: left $0.10 after the third, under its $0.30: the fourth request's last tool result ends on the wrap-up, none before it -> ${bodies.length} requests, ${String(told?.content).slice(0, 40)}`,
+  )
+  check(wrapsIn(bodies[4]!) === 1, `close: the request after it carries it once, where it was told -> ${wrapsIn(bodies[4]!)}`)
+  const [said, note] = stored.slice(-2)
+  check(
+    said?.role === 'assistant' && JSON.stringify(said.content).includes('The stage is built') &&
+      note?.role === 'user' && note.content === '⚠ Step 1 of 5 built, 4 left. The builder spent $1.50 of the $1 one message may spend.',
+    `close: the turn ends on the builder's own words, and the note under them says where the plan got to -> ${JSON.stringify(note?.content)}`,
+  )
+  check(events.includes('"after":true') && events.includes('Step 1 of 5 built'), 'close: the note goes out under the turn, live')
+  const plan = (await Bun.file(join(dir, '.apps-builder/plan.json')).json()) as { steps: { status: string }[] }
+  check(plan.steps.map((s) => s.status).join() === 'done,pending,pending,pending,pending', 'close: plan.json is the plan as the close left it')
+  const kept = stored.find((m) => m.role === 'tool' && JSON.stringify(m.content).includes('Part3.tsx'))
+  check(JSON.stringify(kept?.content ?? '').includes('Stop building now'), 'close: chat.json keeps the wrap-up on the result it was told in')
+  const steps = lines.filter((l) => l.kind === 'step')
+  const turn = lines.find((l) => l.kind === 'turn')
+  check(
+    steps.map((l) => (l.wrapUp ? 'w' : '-')).join('') === '--w--' && turn?.stop === 'budget' && turn.usd === 1.5,
+    `close: the trace marks the step whose result carried it, and the turn stopped on money -> ${steps.map((l) => (l.wrapUp ? 'w' : '-')).join('')}, ${turn?.stop}`,
+  )
+  await rm(dir, { recursive: true, force: true })
+})
+
+test('after the wrap-up, a write_file is refused as under a hold', async () => {
+  const { dir, bodies, stored } = await buildTurn('close-refuse', [
+    write(1),
+    write(2),
+    write(3),
+    { calls: [{ name: 'write_file', args: { path: 'src/Late.tsx', content: 'late' } }, stepOneDone] },
+    { text: 'Step 1 is built; four are left.' },
+  ])
+  const answered = bodies[4]?.messages.filter((m) => m.role === 'tool').map((m) => String(m.content)) ?? []
+  check(
+    !(await Bun.file(join(dir, 'src/Late.tsx')).exists()) && answered.some((c) => c.startsWith('Not written: building has stopped')) &&
+      answered.some((c) => c === 'Plan saved. Now write your closing message: what is built and what is left. Call no more tools.'),
+    `refuse: the late write is not on disk, its result says why, and update_plan says to close -> ${JSON.stringify(answered.slice(-2))}`,
+  )
+  check(stored.at(-1)?.content === '⚠ Step 1 of 5 built, 4 left. The builder spent $1.50 of the $1 one message may spend.', 'refuse: and the turn ends on the plan\'s note')
+  await rm(dir, { recursive: true, force: true })
+})
+
+test('no close under a hold, with every step done, or with money left for the dearest request', () => {
+  const result = [{ role: 'tool' as const, content: [{ type: 'tool-result' as const, toolCallId: 'w', toolName: 'write_file', output: { type: 'text' as const, value: 'wrote' } }] }]
+  const told = (plan: Parameters<typeof closer>[0], spent: number) => {
+    const close = closer(plan, 1)
+    close.after(0.3, spent, 1, result)
+    return [!!plan.closing, close.stop(1, spent)]
+  }
+  check(JSON.stringify(told({ was: planOf('doing', 'pending'), held: false }, 0.9)) === '[true,false]', 'no close: mid-plan with $0.10 left under a $0.30 request, it is told, and the limit no longer stops the turn')
+  check(
+    JSON.stringify([
+      told({ was: planOf('doing', 'pending'), held: true }, 0.9),
+      told({ was: planOf('done', 'done'), held: false }, 0.9),
+      told({ was: planOf('doing', 'pending'), held: false }, 0.7),
+    ]) === '[[false,false],[false,false],[false,false]]',
+    'no close: not while the plan waits for the person, not with every step done, not with $0.30 left for a $0.30 request',
+  )
+})
+
+test("the budget note names the plan's place: 'Step 1 of 5 built, 4 left'", () => {
+  const writing = [{ finishReason: 'tool-calls', toolCalls: [{ toolName: 'write_file' }] }]
+  const closedOnWords = [{ finishReason: 'stop', toolCalls: [] }]
+  const asked = [{ finishReason: 'tool-calls', toolCalls: [{ toolName: 'ask_user' }] }]
+  const place = (plan: ReturnType<typeof planOf>, steps = writing, closed = false) => overBudgetNote(steps, 1.2, 1, { plan, closed })
+  check(
+    place(planOf('done', 'pending', 'pending', 'pending', 'pending')) === '⚠ Step 1 of 5 built, 4 left. The builder spent $1.20 of the $1 one message may spend.',
+    `place: one of five done -> ${place(planOf('done', 'pending', 'pending', 'pending', 'pending'))}`,
+  )
+  check(
+    place(planOf('done', 'doing', 'pending'))?.startsWith('⚠ Step 1 of 3 built, 2 left, step 2 in progress.') === true &&
+      place(planOf('doing', 'pending'))?.startsWith('⚠ No step of 2 built yet, 2 left, step 1 in progress.') === true,
+    `place: the step in progress, and none done yet -> ${place(planOf('doing', 'pending'))}`,
+  )
+  check(
+    place(planOf('done', 'pending'), closedOnWords, true)?.startsWith('⚠ Step 1 of 2') === true &&
+      place(planOf('done', 'pending'), closedOnWords) === null && place(planOf('done', 'pending'), asked, true) === null,
+    'place: a closed turn gets it though it ended on its words; not one that ended on its words unclosed, nor one that asked',
+  )
+  check(isBuildStop(place(planOf('done', 'pending')) ?? '') && !isBuildStop('⚠ The builder spent $1.20 of the $1 one message may spend'), 'place: the client knows it, and only it, by its first words')
+})
+
+test("with no plan, the note is today's", async () => {
+  const today = '⚠ The builder spent $1.20 of the $1 one message may spend and stopped partway through.'
+  const writing = [{ finishReason: 'tool-calls', toolCalls: [{ toolName: 'write_file' }] }]
+  check(
+    overBudgetNote(writing, 1.2, 1)?.startsWith(today) === true &&
+      overBudgetNote(writing, 1.2, 1, { plan: planOf('done', 'done'), closed: true })?.startsWith(today) === true,
+    'no plan: no plan, or every step done, is the note it always was',
+  )
+  const { dir, bodies, stored } = await buildTurn('close-noplan', [write(1), write(2), write(3), write(4), write(5)], false)
+  check(
+    bodies.length === 4 && bodies.every((b) => wrapsIn(b) === 0) && String(stored.at(-1)?.content).startsWith(today),
+    `no plan: $0.30 requests stop after the fourth on $1, told nothing, with today's note -> ${bodies.length} requests, ${String(stored.at(-1)?.content).slice(0, 50)}`,
+  )
+  await rm(dir, { recursive: true, force: true })
 })

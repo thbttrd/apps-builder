@@ -1,10 +1,12 @@
 /**
  * A project's git: a checkpoint per turn, hand edit and restore, and the first build; the
- * timeline those commits are, and putting the files back to one of them; and the note that tells
- * the model what changed outside the chat.
+ * timeline those commits are, what one of them changed, and putting the files back to one of them;
+ * the archive that hands it out; and the note that tells the model what changed outside the chat.
  */
-import { readdir, rm, stat } from 'node:fs/promises'
+import { mkdtemp, readdir, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { Edit, Line } from '../shared/diff'
 import { POD_YAML } from './pod'
 import {
   CHAT,
@@ -12,6 +14,7 @@ import {
   HttpError,
   META,
   META_DIR,
+  SKIP,
   TURN,
   framesDir,
   isMeta,
@@ -191,6 +194,158 @@ export async function listSnapshots(slug: string): Promise<Timeline> {
   return { head: snapshots[0]?.sha ?? '', snapshots: shown }
 }
 
+// ── what a version changed ──────────────────────────────────────────────────
+// Read from git like the timeline: each version is a commit, so what it changed is its diff
+// against the one before. Nothing keeps a second record of it.
+
+/**
+ * One file a version changed, drawn as a write row in the chat draws one (shared/diff.ts): the
+ * changed lines and three around each run of them, `null` between two runs. A binary file has no
+ * lines and no counts; a file past DRAW_MAX has its counts and no lines.
+ */
+export type FileChange = Edit & { status: 'new' | 'deleted' | 'changed'; binary?: true; large?: true }
+
+/**
+ * GET /changes: what the newest version changed, file by file, in git's order; or what the version
+ * History's Changes asked for did (`?sha=`). While a turn runs, the newest is what it has written so
+ * far instead, against the version it started from (`running`).
+ */
+export type Changes = {
+  /** The version shown, as History lists it; while a turn runs, the one it started from. */
+  sha: string
+  at: string
+  subject: string
+  /** As History has it, which marks a restore. */
+  kind: Snapshot['kind']
+  running: boolean
+  files: FileChange[]
+  /** The files' counts, summed. */
+  added: number
+  removed: number
+}
+
+/** Past this many changed lines a file is counted and not drawn: bun.lock after a `template:` version. */
+export const DRAW_MAX = 5000
+
+/** What a version's changes never show: what the file tree never lists (SKIP), at any depth. */
+const CHANGED = ['--', '.', ...[...SKIP].map((d) => `:(exclude,glob)**/${d}/**`)]
+
+/** git, for a diff whose output is parsed: no colour, no rename detection, paths as they are. */
+const DIFF = ['git', '-c', 'core.quotepath=off', 'diff-tree', '-r', '--no-renames', '--no-color']
+
+/**
+ * What a version changed: `sha`, one this project has had, or the newest. `running` says a turn is
+ * running, which changes the newest only: an older version is what it was.
+ */
+export async function versionChanges(dir: string, running: boolean, sha?: string): Promise<Changes> {
+  if (sha !== undefined && !(await hadVersion(dir, safeSha(sha)))) throw new HttpError(404, `no version "${sha}" in this project`)
+  running &&= sha === undefined
+  const log = await capture(['git', 'log', '-1', '--format=%h%x1f%cI%x1f%s%x1f%P', sha ?? 'HEAD'], dir).catch(() => '')
+  const [short = '', at = '', subject = '', parents = ''] = log.replace(/\n$/, '').split('\x1f')
+  // A repo with no commits: nothing to compare, and nothing running can be compared with it.
+  if (!short) return { sha: short, at, subject, kind: 'other', running, files: [], added: 0, removed: 0 }
+  // The first commit has no parent: against the empty tree, every file it holds is new.
+  const before = running ? short : parents.split(' ')[0] || (await capture(['git', 'hash-object', '-t', 'tree', '/dev/null'], dir)).trim()
+  const files = await changesBetween(dir, before, running ? await workTree(dir) : short)
+  return {
+    sha: short,
+    at,
+    subject,
+    kind: kindOf(subject),
+    running,
+    files,
+    added: files.reduce((n, f) => n + f.added, 0),
+    removed: files.reduce((n, f) => n + f.removed, 0),
+  }
+}
+
+/**
+ * The files on disk now, untracked ones included, as a tree: what the running turn's commit will
+ * hold, before it is made. Through an index of its own, so the project's is never touched — a
+ * checkpoint relies on nothing being staged between two of them.
+ */
+async function workTree(dir: string): Promise<string> {
+  const env = { ...process.env, GIT_INDEX_FILE: join(tmpdir(), `ab-changes-${crypto.randomUUID()}`) }
+  try {
+    await capture(['git', 'add', '-A', ...CHANGED], dir, env)
+    return (await capture(['git', 'write-tree'], dir, env)).trim()
+  } finally {
+    await rm(env.GIT_INDEX_FILE, { force: true })
+  }
+}
+
+/**
+ * What changed from one tree to another, file by file. Two diffs of the same pair, read side by
+ * side: `--raw --numstat -z` says how each file changed and by how many lines, and names it
+ * without quoting; the patch holds the lines, one `diff --git` section per file in the same order.
+ * So no path is ever parsed out of a patch's headers, where a space or a quote makes it ambiguous.
+ */
+async function changesBetween(dir: string, from: string, to: string): Promise<FileChange[]> {
+  const [stat, patch] = await Promise.all([
+    capture([...DIFF, '-z', '--raw', '--numstat', from, to, ...CHANGED], dir),
+    capture([...DIFF, '-p', '-U3', from, to, ...CHANGED], dir),
+  ])
+  // The raw entries first, a header then a path each, then the counts, one entry a file.
+  const fields = stat.split('\0')
+  const raw: { status: string; path: string }[] = []
+  let i = 0
+  for (; fields[i]?.startsWith(':'); i += 2) raw.push({ status: fields[i]!.slice(-1), path: fields[i + 1]! })
+  const counts = fields.slice(i, i + raw.length).map((f) => f.split('\t'))
+  const sections = patch.split(/^diff --git /m).slice(1)
+  return raw.map(({ status, path }, k) => {
+    const [plus = '-', minus = '-'] = counts[k] ?? []
+    const change = { path, status: status === 'A' ? 'new' : status === 'D' ? 'deleted' : 'changed' } as const
+    // numstat's "-" for both: git's own binary test, a NUL in the first 8 KB, as GET /file's.
+    if (plus === '-') return { ...change, added: 0, removed: 0, lines: [], binary: true }
+    const added = Number(plus)
+    const removed = Number(minus)
+    if (added + removed > DRAW_MAX) return { ...change, added, removed, lines: [], large: true }
+    return { ...change, added, removed, lines: hunks(sections[k] ?? '') }
+  })
+}
+
+/**
+ * A file's section of a unified diff as Line[]: each line numbered in the file it is from — the
+ * new one for a kept or an added line, the old one for a removed line — and `null` between two
+ * hunks, as edit() in shared/diff.ts lays out a write's.
+ */
+function hunks(section: string): (Line | null)[] {
+  const lines: (Line | null)[] = []
+  let old = 0
+  let now = 0
+  let inside = false
+  for (const l of section.split('\n')) {
+    const at = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l)
+    if (at) {
+      if (inside) lines.push(null)
+      inside = true
+      old = Number(at[1])
+      now = Number(at[2])
+    } else if (!inside) continue
+    else if (l[0] === '+') lines.push({ t: '+', n: now++, s: l.slice(1) })
+    else if (l[0] === '-') lines.push({ t: '-', n: old++, s: l.slice(1) })
+    else if (l[0] === ' ') {
+      old++
+      lines.push({ t: ' ', n: now++, s: l.slice(1) })
+    }
+    // Else "\ No newline at end of file", or the empty string after the last newline.
+  }
+  return lines
+}
+
+/**
+ * Whether `sha` is a version this project has had: HEAD or one before it. A commit id from another
+ * repo, or a dangling one, is not. capture() rather than run() for the one reason: a sha that is not
+ * in the log is an ordinary 404, and run() inherits stderr, so every one of them would print a git
+ * `fatal:` into the journal.
+ */
+async function hadVersion(dir: string, sha: string): Promise<boolean> {
+  return capture(['git', 'merge-base', '--is-ancestor', sha, 'HEAD'], dir).then(
+    () => true,
+    () => false,
+  )
+}
+
 export type RestoreMode = 'code' | 'code+chat'
 
 /**
@@ -207,17 +362,8 @@ export async function restoreSnapshot(
   mode: RestoreMode,
 ): Promise<boolean> {
   const dir = await requireProject(slug)
-  safeSha(sha)
-
-  // Only somewhere this project has actually been. A commit id from another repo, or a
-  // dangling one, is a 404 — not something to check out. capture() rather than run() for
-  // the one reason: a sha that is not in the log is an ordinary 404, and run() inherits
-  // stderr, so every one of them would print a git `fatal:` into the journal.
-  const known = await capture(['git', 'merge-base', '--is-ancestor', sha, 'HEAD'], dir).then(
-    () => true,
-    () => false,
-  )
-  if (!known) throw new HttpError(404, `no snapshot "${sha}" in "${slug}"`)
+  // Only somewhere this project has actually been: not something to check out.
+  if (!(await hadVersion(dir, safeSha(sha)))) throw new HttpError(404, `no snapshot "${sha}" in "${slug}"`)
 
   const subject = await capture(['git', 'log', '-1', '--format=%s', sha], dir)
     .then((s) => s.trim())
@@ -285,6 +431,38 @@ async function noteRestore(dir: string, sha: string, subject: string): Promise<v
   })
   await writeJson(path, messages)
 }
+
+// ── the archive ─────────────────────────────────────────────────────────────
+
+/**
+ * The project to take elsewhere, as the bytes of `<slug>.tar.gz`: one folder named for it, holding
+ * its files as of the newest commit and its .git with every commit — History, version by version.
+ *
+ * A clone, not the directory: HEAD is the last finished version, so what a running turn has
+ * half-written is not in it, nor anything git leaves out — node_modules, dist, what the project's
+ * .gitignore names (.env, *.db), the trace, the diffs, the pod's spec (UNCOMMITTED). The pictures
+ * live outside the project (project.ts, SHOTS). The conversation, the spec and the plan are
+ * committed with each version, so they come along. A clone's checkout is clean by construction, and
+ * its origin, a path on this machine, is dropped. 409 for a project with no commit to hand out.
+ */
+export async function archive(slug: string): Promise<ArrayBuffer> {
+  const dir = await requireProject(slug)
+  if (!(await headSha(dir))) throw new HttpError(409, `"${slug}" has no version to download yet`)
+  // /tmp: an emptyDir on the cluster, whose root filesystem is read-only. An archive is a few MB.
+  const tmp = await mkdtemp(join(tmpdir(), 'ab-archive-'))
+  try {
+    await capture(['git', 'clone', '-q', dir, slug], tmp)
+    await capture(['git', 'remote', 'remove', 'origin'], join(tmp, slug))
+    const tar = Bun.spawn(['tar', 'czf', '-', slug], { cwd: tmp, stdout: 'pipe', stderr: 'ignore' })
+    const bytes = await new Response(tar.stdout).arrayBuffer()
+    if ((await tar.exited) !== 0) throw new Error(`tar of "${slug}" exited non-zero`)
+    return bytes
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+}
+
+// ── edits outside the chat ──────────────────────────────────────────────────
 
 /**
  * What changed in the project since the model last saw it, as a note for the start of a
@@ -405,8 +583,8 @@ export async function checkpoint(
   }
 }
 
-async function capture(cmd: string[], cwd: string): Promise<string> {
-  const proc = Bun.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'ignore' })
+async function capture(cmd: string[], cwd: string, env?: Record<string, string | undefined>): Promise<string> {
+  const proc = Bun.spawn(cmd, { cwd, env, stdout: 'pipe', stderr: 'ignore' })
   const out = await new Response(proc.stdout).text()
   if ((await proc.exited) !== 0) throw new Error(`${cmd.join(' ')} exited non-zero`)
   return out

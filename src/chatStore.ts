@@ -37,6 +37,9 @@ export type State = {
    * forget() drops it with the rest, and a forgotten turn stops writing it (generations).
    */
   usd: number
+  /** What the build has spent of its ceiling, as this tab's turn last booked it, when the turn is
+   *  one of the build's messages (server/build.ts); null otherwise, and from each send(). */
+  buildUsd: number | null
   ready: boolean
   defaultModel: string
   /** What describes screenshots for a project on the default model. */
@@ -66,6 +69,7 @@ const EMPTY: State = {
   busy: false,
   usage: null,
   usd: 0,
+  buildUsd: null,
   ready: true,
   defaultModel: '',
   defaultLookModel: '',
@@ -267,7 +271,7 @@ function apply(slug: string, e: Event, answering: boolean): void {
         since: was?.doing === e.doing && was.what === e.what ? was.since : Date.now(),
       },
     }))
-  else if (e.type === 'spent') update(slug, { usd: e.usd })
+  else if (e.type === 'spent') update(slug, { usd: e.usd, ...(e.build !== undefined && { buildUsd: e.build }) })
   else if (e.type === 'done') {
     update(slug, { usage: e.usage })
     if (e.aborted) patchLast(slug, (t) => said(t, '⏹ stopped'))
@@ -292,6 +296,7 @@ export async function send(slug: string, message: string, ask?: string): Promise
     busy: true,
     attached: true,
     usage: null,
+    buildUsd: null,
     activity: { doing: 'waiting', since: Date.now() },
     heard: Date.now(),
     turns: [

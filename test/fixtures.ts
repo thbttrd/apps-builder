@@ -4,9 +4,14 @@
  * relay and pacing. The design fixtures are here too, because check-preview's design routes
  * serve the same page the design tests check.
  */
+import { mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect } from 'bun:test'
-import type { TextStreamPart, ToolSet } from 'ai'
+import type { ModelMessage, TextStreamPart, ToolSet } from 'ai'
+import { chat } from '../server/agent'
+import { COMMIT, checkpoint } from '../server/git'
+import { CHAT } from '../server/project'
+import { TRACE } from '../server/trace'
 import type { ChatEvent } from '../server/stream'
 import { type Activity, type Thought, activityOf, paceOf, traceOf } from '../server/activity'
 import { type Clock, relay } from '../server/stream'
@@ -215,3 +220,66 @@ export const noteOf = (t: Turn | undefined) => t?.role === 'user' && !!t.note
 /** A user turn's text, or a reply's words, its blocks as paragraphs. */
 export const textOf = (t: Turn | undefined) =>
   t?.role === 'user' ? t.text : segments(t, 'text').map((s) => s.text).join('\n\n')
+
+// ── a turn through chat() itself ───────────────────────────────────────────
+
+/** An answer of the fake OpenRouter: tool calls, or words that end the turn. */
+export type Answer = { calls: { name: string; args: object }[] } | { text: string }
+/** A request's body as the provider sent it, in OpenAI's shape. */
+export type Sent = { messages: { role: string; content: unknown; tool_call_id?: string }[] }
+
+/**
+ * A scratch project at TMP/<slug>, made afresh: `files` written (objects as JSON), a git repo, the
+ * scaffold committed. What chat() needs: package.json and project.json, given or not.
+ */
+export async function scratch(slug: string, files: Record<string, string | object>): Promise<string> {
+  const dir = join(TMP, slug)
+  await rm(dir, { recursive: true, force: true })
+  await mkdir(join(dir, 'src'), { recursive: true })
+  const all = { 'package.json': '{}', '.apps-builder/project.json': {}, ...files }
+  for (const [path, body] of Object.entries(all)) await Bun.write(join(dir, path), typeof body === 'string' ? body : JSON.stringify(body))
+  await Bun.spawn(['git', 'init', '-q'], { cwd: dir }).exited
+  await checkpoint(dir, COMMIT.scaffold)
+  return dir
+}
+
+/**
+ * One turn through chat() itself, with OpenRouter faked where the provider reaches it: each request
+ * is answered by `reply`, given its body and how many came before, at $`usd` each; every body is
+ * kept. The catalog and the rest are refused, which a turn lives without. Then what the turn left:
+ * its events, chat.json, and the trace's lines. A refusal before the stream rejects, as chat() does.
+ */
+export async function routed(slug: string, message: string, reply: (body: Sent, n: number) => Answer, { ask, usd = 0.3 }: { ask?: string; usd?: number } = {}) {
+  const dir = join(TMP, slug)
+  const bodies: Sent[] = []
+  const real = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input)
+    if (!url.endsWith('/chat/completions')) return new Response('{"error":{"code":404}}', { status: 404 })
+    const body = JSON.parse(String(init?.body)) as Sent
+    bodies.push(body)
+    const r = reply(body, bodies.length - 1)
+    const n = bodies.length
+    const delta =
+      'text' in r
+        ? { role: 'assistant', content: r.text }
+        : { role: 'assistant', tool_calls: r.calls.map((c, i) => ({ index: i, id: `r${n}-${i}`, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.args) } })) }
+    const chunks = [
+      { id: 'g', choices: [{ index: 0, delta, finish_reason: null }] },
+      { id: 'g', choices: [{ index: 0, delta: {}, finish_reason: 'text' in r ? 'stop' : 'tool_calls' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, cost: usd } },
+    ]
+    return new Response(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join('')}data: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+  }) as typeof fetch
+  let events = ''
+  try {
+    events = await new Response(await chat(slug, message, ask)).text()
+  } finally {
+    globalThis.fetch = real
+  }
+  const stored = (await Bun.file(join(dir, CHAT)).json()) as ModelMessage[]
+  const lines = (await Bun.file(join(dir, TRACE)).text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown> & { kind: string })
+  return { dir, bodies, events, stored, lines }
+}
+
+/** A write_file reply, to a file of its own. */
+export const writing = (n: number): Answer => ({ calls: [{ name: 'write_file', args: { path: `src/Part${n}.tsx`, content: `part ${n}` } }] })

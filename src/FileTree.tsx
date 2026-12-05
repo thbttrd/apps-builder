@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { type ReactNode, useState } from 'react'
 
 /** A directory has `children`; a file has null. Nothing else distinguishes them. */
 type TreeNode = { name: string; path: string; children: TreeNode[] | null }
@@ -38,14 +38,23 @@ function sorted(nodes: TreeNode[]): TreeNode[] {
   return nodes
 }
 
+/** The files in the order the tree shows them, top to bottom with every directory open. */
+export function treeOrder(paths: string[]): string[] {
+  const walk = (nodes: TreeNode[]): string[] => nodes.flatMap((n) => (n.children ? walk(n.children) : [n.path]))
+  return walk(buildTree(paths))
+}
+
 export default function FileTree({
   files,
   selected,
   onSelect,
+  aside,
 }: {
   files: string[]
   selected: string | null
   onSelect: (path: string) => void
+  /** What a file's row carries after its name: the Changes view's counts. */
+  aside?: (path: string) => ReactNode
 }) {
   // Collapsed, not expanded: a generated project is a dozen files, so everything open
   // is the useful default and this set stays empty until someone closes something.
@@ -71,6 +80,7 @@ export default function FileTree({
           collapsed={collapsed}
           onToggle={toggle}
           onSelect={onSelect}
+          aside={aside}
         />
       ))}
     </ul>
@@ -84,6 +94,7 @@ function Branch({
   collapsed,
   onToggle,
   onSelect,
+  aside,
 }: {
   node: TreeNode
   depth: number
@@ -91,6 +102,7 @@ function Branch({
   collapsed: ReadonlySet<string>
   onToggle: (path: string) => void
   onSelect: (path: string) => void
+  aside?: (path: string) => ReactNode
 }) {
   // py-2 everywhere: these rows are tapped on a phone, where anything under 44px is a
   // coin toss. Indent is inline because the depth is data, not one of six fixed classes.
@@ -120,6 +132,7 @@ function Branch({
                 collapsed={collapsed}
                 onToggle={onToggle}
                 onSelect={onSelect}
+                aside={aside}
               />
             ))}
           </ul>
@@ -134,11 +147,18 @@ function Branch({
         onClick={() => onSelect(node.path)}
         aria-current={node.path === selected ? 'true' : undefined}
         style={pad}
-        className={`w-full text-left py-2 pr-2 rounded-md truncate ${
+        className={`w-full text-left py-2 pr-2 rounded-md ${aside ? 'flex items-center gap-2' : 'truncate'} ${
           node.path === selected ? 'bg-current/10' : 'opacity-80 hover:opacity-100 hover:bg-current/5'
         }`}
       >
-        {node.name}
+        {aside ? (
+          <>
+            <span className="min-w-0 flex-1 truncate">{node.name}</span>
+            {aside(node.path)}
+          </>
+        ) : (
+          node.name
+        )}
       </button>
     </li>
   )

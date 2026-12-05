@@ -49,6 +49,81 @@ export function configured(): boolean {
 }
 
 /**
+ * GET /api/credit: what is left to spend on OpenRouter, as OpenRouter has it, or `left: null` when
+ * that is unknown. `of` says which figure it is: the account's credits less its usage, or the key's
+ * own limit left, when the key has one and less of it is left (the owner's answer on #109). For the
+ * key's, `every` is how often its limit resets (OpenRouter's word, null for a limit that never does)
+ * and `resets` the next time it does. `at`: when OpenRouter was read.
+ */
+export type Credit =
+  | { left: null }
+  | { left: number; of: 'account'; at: string }
+  | { left: number; of: 'key'; every: 'daily' | 'weekly' | 'monthly' | null; resets: string | null; at: string }
+
+/** OpenRouter's ledger books a turn 80 to 125 s late, so asking more often than this shows nothing new. */
+const CREDIT_MS = 60_000
+/** A screen asks as it opens: past this, it shows no figure rather than wait for one. */
+const CREDIT_TIMEOUT_MS = 5_000
+
+/**
+ * The credit left, read with `key`, at most once a minute: an ask within a minute of a reading gets
+ * that reading, and asks that meet a reading on its way share it. Both reads are free. Without a key,
+ * or when either read is refused, errs or outlasts `timeoutMs`, the credit is unknown, and that is
+ * not kept: the next ask tries OpenRouter again. The key goes to OpenRouter only, and the answer is
+ * figures. Never the figure worked out from our own spend records: OpenRouter's is what it refuses on.
+ * Exported for test/routes.test.ts, which hands it a stub `fetch` and a clock.
+ */
+export function creditReader(
+  key: string,
+  get: typeof globalThis.fetch = fetch,
+  clock: () => number = Date.now,
+  timeoutMs = CREDIT_TIMEOUT_MS,
+): () => Promise<Credit> {
+  let last: { at: number; credit: Promise<Credit> } | null = null
+  return () => {
+    if (!key) return Promise.resolve({ left: null })
+    const now = clock()
+    if (last && now - last.at < CREDIT_MS) return last.credit
+    const credit: Promise<Credit> = readCredit(key, get, now, timeoutMs).catch((e: Error) => {
+      console.error('[credit]', e.message)
+      if (last?.credit === credit) last = null
+      return { left: null }
+    })
+    last = { at: now, credit }
+    return credit
+  }
+}
+
+type Credits = { total_credits: number; total_usage: number }
+type KeyInfo = {
+  limit: number | null
+  limit_remaining: number | null
+  limit_reset: 'daily' | 'weekly' | 'monthly' | null
+  effective_budget?: { resets_at?: string | null } | null
+}
+
+async function readCredit(key: string, get: typeof globalThis.fetch, now: number, timeoutMs: number): Promise<Credit> {
+  const signal = AbortSignal.timeout(timeoutMs)
+  const read = async <T>(path: string): Promise<T> => {
+    const r = await get(`https://openrouter.ai/api/v1/${path}`, { headers: { Authorization: `Bearer ${key}` }, signal })
+    if (!r.ok) throw new Error(`/${path}: HTTP ${r.status}`)
+    return ((await r.json()) as { data: T }).data
+  }
+  const [credits, own] = await Promise.all([read<Credits>('credits'), read<KeyInfo>('key')])
+  const account = credits.total_credits - credits.total_usage
+  if (!Number.isFinite(account)) throw new Error('/credits: no figures')
+  const at = new Date(now).toISOString()
+  if (own.limit !== null && typeof own.limit_remaining === 'number' && own.limit_remaining < account) {
+    const every = own.limit_reset ?? null
+    return { left: Math.max(0, own.limit_remaining), of: 'key', every, resets: every ? (own.effective_budget?.resets_at ?? null) : null, at }
+  }
+  return { left: Math.max(0, account), of: 'account', at }
+}
+
+/** The server's: GET /api/credit asks this one. */
+export const credit = creditReader(API_KEY)
+
+/**
  * A model for a one-off call — naming a project, answering a look — at reasoning 'low', not off:
  * GLM refuses `enabled: false` ("Reasoning is mandatory"), and at its default it spent 729
  * reasoning tokens and 19 s describing one screenshot; at 'low', 0 tokens and 9 s for an answer

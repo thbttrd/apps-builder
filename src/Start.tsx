@@ -1,9 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import { DEFAULT_BUDGET } from '../shared/settings'
 import { slugify } from '../shared/slug'
 import { short } from '../shared/models'
+import LowCredit from './LowCredit'
 import More, { type Section, useDraft } from './More'
 import ThemeToggle from './ThemeToggle'
-import type { Settings } from './api'
+import type { Credit, Settings } from './api'
 import { CloseIcon, LayersIcon, SendIcon } from './icons'
 
 /**
@@ -18,6 +20,7 @@ import { CloseIcon, LayersIcon, SendIcon } from './icons'
  */
 export default function Start({
   name,
+  credit,
   busy,
   error,
   onBack,
@@ -25,6 +28,8 @@ export default function Start({
 }: {
   /** Typed on the projects screen, or '' to have the server name it from the prompt. */
   name: string
+  /** The credit left on OpenRouter: a line above the box while it is less than one message may spend. */
+  credit: Credit | null
   busy: boolean
   error: string | null
   onBack: () => void
@@ -142,6 +147,9 @@ export default function Start({
             onStart(text, draft.settings)
           }}
         >
+          {/* The first message starts a build like any other: measured against the spend per
+              message the project will be made with, More's draft here. */}
+          <LowCredit credit={credit} budget={draft.settings.budget ?? DEFAULT_BUDGET} className="mb-3" />
           <div className="flex items-end gap-2 rounded-3xl border border-current/15 bg-paper/90 p-2 shadow-xl shadow-black/10 backdrop-blur focus-within:border-current/35">
             <textarea
               // The page is this box; there is nothing else to be focused for.

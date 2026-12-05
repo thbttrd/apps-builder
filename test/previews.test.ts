@@ -9,10 +9,14 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { join } from 'node:path'
 import { expect, mock, test } from 'bun:test'
 import { TMP } from './fixtures'
+import type { Project } from '../server/previews'
+import type { Trashed } from '../server/trash'
 
 const removed: string[] = []
 /** removeData fails, as a PVC delete the API refuses does. */
 let dataRefused = false
+/** What was asked of the databases' volume: `rename <from> <to>` and `remove <key> <dataId>`. */
+const dataCalls: string[] = []
 /** The preview image's ab.lock label, as podman reads it: '' is an image with none, which is not asked more. */
 let builtFrom = ''
 const pod = Bun.serve({
@@ -37,13 +41,15 @@ mock.module('../server/backend', () => ({
     exited: () => new Promise<void>(() => {}),
     logs: async () => '',
     dataVolume: async () => undefined,
-    removeData: async () => {
+    removeData: async (key: string, dataId: string) => {
       if (dataRefused) throw new Error('delete data-x: 500 the API refused')
+      dataCalls.push(`remove ${key} ${dataId}`)
     },
-    renameData: async () => {},
+    renameData: async (from: string, to: string) => void dataCalls.push(`rename ${from} ${to}`),
   },
 }))
-const { addressOf, deleteProject, projectOf, reapIdle, startPreview } = await import('../server/previews')
+const { addressOf, deleteProject, listProjects, projectOf, reapIdle, startPreview } = await import('../server/previews')
+const { TRASH_MS, listTrash, reapTrash } = await import('../server/trash')
 const { COMMIT, checkpoint, noteOutsideEdits } = await import('../server/git')
 const { websocket } = await import('../server/dispatch')
 const { app } = await import('../server/routes')
@@ -119,6 +125,115 @@ test("a delete whose database volume can't be removed keeps the project: nothing
   expect(existsSync(join(TMP, slug, 'package.json'))).toBe(true)
   await deleteProject(slug) // and the retry goes through
   expect(existsSync(join(TMP, slug))).toBe(false)
+})
+
+// ── the trash ───────────────────────────────────────────────────────────────
+
+/** A started project with a commit, a database's dataId and its pictures, as one that has run has. */
+async function lived(slug: string): Promise<string> {
+  const dir = join(TMP, slug)
+  mkdirSync(join(dir, '.apps-builder'), { recursive: true })
+  writeFileSync(join(dir, '.apps-builder', 'project.json'), JSON.stringify({ usd: 0.42, turns: 3, dataId: 'abcd1234' }))
+  writeFileSync(join(dir, 'App.tsx'), 'v1')
+  mkdirSync(join(TMP, '.shots', slug), { recursive: true })
+  writeFileSync(join(TMP, '.shots', `${slug}.png`), 'card')
+  writeFileSync(join(TMP, '.shots', slug, 'abc1234.png'), 'frame')
+  await started(slug)
+  Bun.spawnSync(['git', 'init', '-q'], { cwd: dir })
+  await checkpoint(dir, 'turn 1: v1')
+  return slug
+}
+const trash = async (slug: string) => {
+  const r = await app.request(`/api/projects/${slug}/trash`, { method: 'POST' })
+  expect(r.status).toBe(201)
+  return (await r.json()) as Trashed
+}
+const putBack = (id: string) => app.request(`/api/trash/${id}/put-back`, { method: 'POST' })
+const entry = (id: string, ...p: string[]) => join(TMP, '.trash', id, ...p)
+const listed = async (slug: string) => (await listProjects()).some((p) => p.slug === slug)
+
+test('a project moved to the trash is out of the listing and its pod is removed; its files, its pictures and its database volume are kept', async () => {
+  const slug = await lived('trash-me')
+  dataCalls.length = 0
+  const t = await trash(slug)
+  expect(t.slug).toBe(slug)
+  expect(await listed(slug)).toBe(false)
+  expect(removed).toContain(`ab-unit-${slug}`)
+  expect(existsSync(join(TMP, slug))).toBe(false)
+  expect(readFileSync(entry(t.id, 'project', 'App.tsx'), 'utf8')).toBe('v1')
+  expect(readFileSync(entry(t.id, 'shot.png'), 'utf8')).toBe('card')
+  expect(readFileSync(entry(t.id, 'frames', 'abc1234.png'), 'utf8')).toBe('frame')
+  // Moved aside under podman, where the volume is named by the slug; never removed.
+  expect(dataCalls).toEqual([`rename ${slug} .trash-${t.id}`])
+  expect((await listTrash()).map((x) => x.id)).toContain(t.id)
+})
+
+test('put back, it is listed again, stopped, with its history and the same data id', async () => {
+  const [t] = (await listTrash()).filter((x) => x.slug === 'trash-me')
+  dataCalls.length = 0
+  const r = await putBack(t!.id)
+  expect(r.status).toBe(200)
+  const p = (await r.json()) as Project
+  expect([p.slug, p.running, p.dataId, p.usd, p.turns]).toEqual(['trash-me', false, 'abcd1234', 0.42, 3])
+  expect(await listed('trash-me')).toBe(true)
+  expect(Bun.spawnSync(['git', 'log', '--format=%s'], { cwd: join(TMP, 'trash-me') }).stdout.toString().trim()).toBe('turn 1: v1')
+  expect(readFileSync(join(TMP, '.shots', 'trash-me.png'), 'utf8')).toBe('card')
+  expect(dataCalls).toEqual([`rename .trash-${t!.id} trash-me`])
+  expect(existsSync(entry(t!.id))).toBe(false)
+})
+
+test("a trashed project's name is free at once; put back under a name taken since, it comes back with -2", async () => {
+  const t = await trash(await lived('reused'))
+  // A new project of the name: what createProject's mkdir would find free.
+  mkdirSync(join(TMP, 'reused'))
+  writeFileSync(join(TMP, 'reused', 'package.json'), '{}')
+  const p = (await (await putBack(t.id)).json()) as Project
+  expect(p.slug).toBe('reused-2')
+  expect(readFileSync(join(TMP, 'reused-2', 'App.tsx'), 'utf8')).toBe('v1')
+  expect(readFileSync(join(TMP, 'reused', 'package.json'), 'utf8')).toBe('{}')
+})
+
+test('put back when its name and -2 to -9 are all taken, it stays in the trash and the 409 says why', async () => {
+  const t = await trash(await lived('crowded'))
+  for (const n of ['crowded', ...[2, 3, 4, 5, 6, 7, 8, 9].map((i) => `crowded-${i}`)]) mkdirSync(join(TMP, n), { recursive: true })
+  const r = await putBack(t.id)
+  expect(r.status).toBe(409)
+  expect(((await r.json()) as { error: string }).error).toContain('are all taken')
+  expect(existsSync(entry(t.id, 'project', 'App.tsx'))).toBe(true)
+})
+
+test('a trashed project is no project to the other routes: a start is a 404', async () => {
+  const t = await trash(await lived('nowhere'))
+  for (const [method, path] of [
+    ['POST', 'start'],
+    ['GET', 'archive'],
+    ['GET', 'files'],
+    ['GET', 'history'],
+  ] as const) {
+    expect([path, (await app.request(`/api/projects/nowhere/${path}`, { method })).status]).toEqual([path, 404])
+  }
+  expect(t.slug).toBe('nowhere')
+})
+
+test('after 30 days in the trash a project is removed for good, volume included; at 29 it is kept', async () => {
+  const t = await trash(await lived('thirty-days'))
+  dataCalls.length = 0
+  await reapTrash(Date.parse(t.deletedAt) + TRASH_MS - 86_400_000)
+  expect(existsSync(entry(t.id, 'project'))).toBe(true)
+  expect(dataCalls).toEqual([])
+  await reapTrash(Date.parse(t.deletedAt) + TRASH_MS)
+  expect(existsSync(entry(t.id))).toBe(false)
+  expect(dataCalls).toContain(`remove .trash-${t.id} abcd1234`)
+})
+
+test("a removal whose volume can't be removed leaves the project in the trash", async () => {
+  const t = await trash(await lived('stubborn'))
+  dataRefused = true
+  expect((await app.request(`/api/trash/${t.id}`, { method: 'DELETE' })).status).toBe(500)
+  dataRefused = false
+  expect(existsSync(entry(t.id, 'project', 'App.tsx'))).toBe(true)
+  expect((await app.request(`/api/trash/${t.id}`, { method: 'DELETE' })).status).toBe(204) // and the retry goes through
+  expect(existsSync(entry(t.id))).toBe(false)
 })
 
 // ── a project follows the template's dependencies ──────────────────────────

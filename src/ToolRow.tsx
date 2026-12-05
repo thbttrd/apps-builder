@@ -1,5 +1,6 @@
 import { memo, useState } from 'react'
 import { type Edit, api } from './api'
+import type { Line } from '../shared/diff'
 import type { Tool } from './turns'
 import { useDisclosure } from './hooks'
 import { ChevronIcon } from './icons'
@@ -50,7 +51,6 @@ export const WriteRow = memo(function WriteRow({
     diff,
   )
 
-  const width = typeof diff === 'object' && diff ? String(Math.max(0, ...diff.lines.map((l) => l?.n ?? 0))).length : 0
 
   return (
     <div {...wrapProps} className="scroll-mb-8">
@@ -84,27 +84,7 @@ export const WriteRow = memo(function WriteRow({
                 tabIndex={0}
                 className="max-h-[min(50dvh,32rem)] overflow-y-auto overscroll-contain rounded-lg border border-current/10 py-1 font-mono text-xs leading-5"
               >
-                {diff.lines.map((l, i) =>
-                  l ? (
-                    <div
-                      key={i}
-                      className={`flex ${l.t === '+' ? 'bg-green-500/15' : l.t === '-' ? 'bg-red-500/15' : ''}`}
-                    >
-                      <span
-                        style={{ width: `${width + 2}ch` }}
-                        className="shrink-0 select-none pr-[1ch] text-right tabular-nums opacity-45"
-                      >
-                        {l.n}
-                      </span>
-                      <span className="w-[2ch] shrink-0 select-none opacity-70">{l.t === ' ' ? '' : l.t}</span>
-                      <span className="min-w-0 flex-1 whitespace-pre-wrap wrap-anywhere pr-2">{l.s || ' '}</span>
-                    </div>
-                  ) : (
-                    <div key={i} style={{ paddingLeft: `${width + 1}ch` }} className="select-none opacity-45">
-                      ⋯
-                    </div>
-                  ),
-                )}
+                <DiffLines lines={diff.lines} />
               </div>
             </>
           ))}
@@ -112,3 +92,27 @@ export const WriteRow = memo(function WriteRow({
     </div>
   )
 })
+
+/**
+ * A diff's lines as a write row draws them, and the code pane's Changes view after it: removed on
+ * red and added on green, each numbered as in its file and marked − or +, ⋯ where kept lines are
+ * left out between two runs. Wrapped, never scrolled sideways; the caller gives the font and the box.
+ */
+export function DiffLines({ lines }: { lines: (Line | null)[] }) {
+  const width = String(Math.max(0, ...lines.map((l) => l?.n ?? 0))).length
+  return lines.map((l, i) =>
+    l ? (
+      <div key={i} className={`flex ${l.t === '+' ? 'bg-green-500/15' : l.t === '-' ? 'bg-red-500/15' : ''}`}>
+        <span style={{ width: `${width + 2}ch` }} className="shrink-0 select-none pr-[1ch] text-right tabular-nums opacity-45">
+          {l.n}
+        </span>
+        <span className="w-[2ch] shrink-0 select-none opacity-70">{l.t === ' ' ? '' : l.t}</span>
+        <span className="min-w-0 flex-1 whitespace-pre-wrap wrap-anywhere pr-2">{l.s || ' '}</span>
+      </div>
+    ) : (
+      <div key={i} style={{ paddingLeft: `${width + 1}ch` }} className="select-none opacity-45">
+        ⋯
+      </div>
+    ),
+  )
+}

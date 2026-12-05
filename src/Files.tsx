@@ -67,7 +67,14 @@ function drop({ open, path }: Tabs, gone: (p: string) => boolean): Tabs {
   return { open: kept, path: kept[Math.min(slot, kept.length - 1)] ?? null }
 }
 
-export default function Files({ slug }: { slug: string }) {
+export default function Files({
+  slug,
+  reveal,
+}: {
+  slug: string
+  /** A file to bring up in the editor: what Changes' "open in Files" asks for. */
+  reveal?: { path: string } | null
+}) {
   const [files, setFiles] = useState<string[]>([])
   const [{ open, path }, setTabs] = useState<Tabs>({ open: [], path: null })
   const [body, setBody] = useState<FileBody | null>(null)
@@ -176,6 +183,15 @@ export default function Files({ slug }: { slug: string }) {
       path: t.path !== null && dirty.has(t.path) ? t.path : p,
     }))
   }, [files, wrote])
+
+  // Changes' "open in Files": that file in a tab of its own, on screen. Once the listing has it,
+  // so a file the newest version created and the tree has not caught up with still opens.
+  const revealed = useRef(reveal)
+  useEffect(() => {
+    if (!reveal || reveal === revealed.current || !files.includes(reveal.path)) return
+    revealed.current = reveal
+    openFile(reveal.path)
+  }, [files, reveal])
 
   // A tab's parked editor and its mark go with the tab, whether × closed it or a turn
   // deleted its file. Here rather than in closeFile: closing the active tab unmounts its

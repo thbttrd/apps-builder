@@ -13,10 +13,13 @@ export type { ChatEvent, Usage } from '../server/stream'
 export type { ChatGet, FileBody, House, Tree, Written } from '../server/routes'
 export type { DesignView, DocView, ExampleId } from '../server/design'
 export type { Edit } from '../shared/diff'
-export type { RestoreMode, Snapshot, Timeline } from '../server/git'
+export type { Changes, FileChange, RestoreMode, Snapshot, Timeline } from '../server/git'
 export type { Project } from '../server/previews'
+export type { Trashed } from '../server/trash'
+export type { Folder } from '../server/folders'
 export type { Gate, Settings, SettingsChange } from '../shared/settings'
 export type { VersionInfo, Entry, Section, Block } from '../server/version'
+export type { Credit } from '../server/model'
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, init)

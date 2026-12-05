@@ -35,6 +35,9 @@ import type { Seer } from './pilot'
 import { sentWindow } from '../shared/params'
 import { buildEffortOf, catalog } from '../shared/models'
 import { DEFAULT_BUDGET, dollars } from '../shared/settings'
+import { buildStopNote } from '../shared/build'
+import { type Build, answersPlan, buildOf, holding, readBuild, writeBuild } from './build'
+import { estimate, tracedSteps } from './estimate'
 import {
   DEFAULT_LOOK_MODEL,
   DEFAULT_MODEL,
@@ -46,7 +49,7 @@ import {
   loopModel,
   outputLimit,
 } from './model'
-import { type Hold, PLAN, type Plan, SAVED_SPEC, type SavedSpec, effortStep, endsOnAsk, heldAgain, heldStopNote } from './plan'
+import { type Hold, PLAN, type Plan, SAVED_SPEC, type SavedSpec, closer, effortStep, endsOnAsk, heldAgain, heldStopNote } from './plan'
 import { SYSTEM } from './prompt'
 import { type ChatEvent, isAbort, relay } from './stream'
 import { tools } from './tools'
@@ -145,7 +148,14 @@ export type DesignBrief = { brief: Brief; inspiration: Entry | null }
  * What the Artefacts pane shows (GET /artefacts): each null until it is first saved. `examples`
  * is the design examples and the phase they are in, which the chat's picker reads too.
  */
-export type ArtefactsView = { spec: SavedSpec | null; plan: Plan | null; design: DesignBrief | null; examples: DesignView | null }
+export type ArtefactsView = {
+  spec: SavedSpec | null
+  plan: Plan | null
+  design: DesignBrief | null
+  examples: DesignView | null
+  /** The build's ceiling and what it has spent against it, while one holds for the plan (build.ts). */
+  build: { ceiling: number; spent: number } | null
+}
 
 /**
  * spec.json or plan.json as its schema has it. Never throws: unreadable or of another shape (a hand edit, an
@@ -157,17 +167,20 @@ const readSaved = <T>(dir: string, file: string, schema: { safeParse: (v: unknow
 
 export async function artefacts(slug: string): Promise<ArtefactsView> {
   const dir = await requireProject(slug)
-  const [spec, plan, design, meta, built] = await Promise.all([
+  const [spec, plan, design, meta, built, stored] = await Promise.all([
     readSaved<SavedSpec>(dir, SPEC_FILE, SAVED_SPEC),
     readSaved<Plan>(dir, PLAN_FILE, PLAN),
     readDesign(dir),
     readMeta(slug),
     isBuilt(dir),
+    readBuild(dir),
   ])
   const brief = design?.brief
+  const build = holding(stored, plan)
   return {
     spec,
     plan,
+    build: build && { ceiling: build.ceiling, spent: build.spent },
     design: brief ? { brief, inspiration: bySlug(brief.inspiration) ?? null } : null,
     examples: design?.examples ? designView(designPhase(meta.design === true, built, design), design) : null,
   }
@@ -192,9 +205,10 @@ export async function chat(slug: string, message: string, ask?: string): Promise
   // project's own, within it (loopModel).
   const full = await outputLimit(model)
   const maxOut = sentWindow(meta.params?.max_tokens, full)
-  // What a step of the plan is built at (see effortStep). Without the catalog, nothing changes.
+  // What a step of the plan is built at (see effortStep): less than planned, unless the project builds
+  // at the planned effort (More › Harness). Without the catalog, nothing changes.
   const entry = await catalog().then((ms) => ms.find((m) => m.id === model), () => undefined)
-  const build = buildEffortOf(entry, meta.params?.effort)
+  const buildEffort = buildEffortOf(entry, meta.params?.effort, meta.plannedEffort)
   // One turn per project, claimed only now that the reads above are done (claim). A second POST
   // that got here first is refused; one that overwrote the claim left this turn unstoppable,
   // and two loops editing the same files.
@@ -213,6 +227,18 @@ export async function chat(slug: string, message: string, ask?: string): Promise
     release()
     throw new HttpError(409, 'that question was already answered: the chat now shows where it is')
   }
+  // The build this message runs under (build.ts): one of the build's messages stops on what is left of
+  // the ceiling chosen on the plan's card, any other on Spend per message. Read before anything commits,
+  // so a ceiling the card does not offer is refused with nothing changed. Neither read throws.
+  const planned = await readSaved<Plan>(dir, PLAN_FILE, PLAN)
+  const verdict = buildOf(message, answersPlan(past), await readBuild(dir), planned)
+  if ('refused' in verdict) {
+    release()
+    throw new HttpError(400, verdict.refused)
+  }
+  const { building, build } = verdict
+  // What stops the turn on money (closer): what is left of the build's ceiling, or Spend per message.
+  const limit = building && build ? build.ceiling - build.spent : budget
 
   // After the inflight claim, not before: it commits, and two turns must not race to.
   // A user turn of its own, like noteRestore()'s, so the person sees what the model was
@@ -249,10 +275,21 @@ export async function chat(slug: string, message: string, ask?: string): Promise
   // update_plan cannot talk its way past one.
   // Never throws (readSaved): this is after the claim, and a plan.json broken by hand would leave the
   // project "running". gateOf reads `was.steps`.
-  const plan: Hold = {
-    was: await readSaved<Plan>(dir, PLAN_FILE, PLAN),
-    held: false,
+  const plan: Hold = { was: planned, held: false }
+  // The build this turn counts against, while it holds for the plan: a plan whose steps change
+  // mid-turn goes back to its card (gateOf), and what comes after is not the old build's.
+  const counting = (): Build | null => (building ? holding(build, plan.was) : null)
+  // build.json one write at a time, in the order the figures came: a look's cost lands inside a step.
+  let saving = Promise.resolve()
+  const saveBuild = () => {
+    const now = counting()
+    if (!now) return saving
+    const text = { ...now }
+    saving = saving.then(() => writeBuild(dir, text)).catch((e: Error) => console.error(`[agent ${slug}] build.json:`, e.message))
+    return saving
   }
+  // A new ceiling, or Go on's, holds from now: kept before the first request, as the commit will.
+  if (building) await saveBuild()
 
   // Every path this turn wrote or deleted, relative to the project. At the end the turn
   // commits only these, so an edit someone else made meanwhile is left for its own commit.
@@ -273,6 +310,11 @@ export async function chat(slug: string, message: string, ask?: string): Promise
   let spend = (_: number) => {}
   const book = async (usd: number) => {
     if (!usd) return
+    const into = counting()
+    if (into) {
+      into.spent += usd
+      void saveBuild()
+    }
     await updateMeta(slug, (m) => ({ usd: m.usd + usd })).then(
       (m) => spend(m.usd),
       (e: Error) => console.error(`[agent ${slug}] tally:`, e.message),
@@ -314,11 +356,17 @@ export async function chat(slug: string, message: string, ask?: string): Promise
   let tell = (_: Activity) => {}
   const track = activityOf((a) => tell(a))
 
+  // The close on money (closer): told on a tool result once what is left is under the dearest
+  // request, with a step of the plan still to do. chat.json keeps what the builder was told.
+  const close = closer(plan, limit)
+  let paid = 0
   // chat.json as each step ends (keepSteps), so a restart mid-turn loses one request, not the turn.
   const chatPath = join(dir, CHAT)
-  const keep = keepSteps(chatPath, messages)
-  // The effort each request went out at, for its trace line: the build effort mid-plan.
-  const pick = effortStep(plan, build, (effort) => loopModel(model, { ...meta.params, effort }, full))
+  const keep = keepSteps(chatPath, messages, (m) => close.told(m))
+  // The effort each request went out at, for its trace line: the build effort mid-plan. A build's
+  // requests go out at it, or at the project's own where it has none: what its estimate is for.
+  const builtAt = String(buildEffort ?? meta.params?.effort ?? '')
+  const pick = effortStep(plan, buildEffort, (effort) => loopModel(model, { ...meta.params, effort }, full))
   let sent: string | undefined
   let stepNo = 0
   // `streamRetries` stays at its default of 0. A retry resets the step the SDK is recording
@@ -333,20 +381,41 @@ export async function chat(slug: string, message: string, ask?: string): Promise
     // the design examples' pages (see design.ts); `messages` itself, reasoning and all, is what
     // the turn persists at its end.
     messages: unreasoned(withoutPlans(withoutHtml(messages)), reasonedFrom(model, past)),
-    tools: tools(slug, dir, { gate: meta.gate ?? 'step', plan, see, own, runs: track.runs, design, built }),
+    tools: tools(slug, dir, {
+      gate: meta.gate ?? 'step',
+      plan,
+      see,
+      own,
+      runs: track.runs,
+      design,
+      built,
+      build: () => holding(build, plan.was),
+      likely: async (steps) => {
+        const cost = estimate(steps, model, builtAt, await tracedSteps(), entry)
+        return cost && { ...cost, steps, model, effort: builtAt }
+      },
+    }),
     // Code ends the examples' turn once the last one is settled: the picker is the answer. The
-    // others end a turn that has spent its budget, or wrote on through a hold (heldAgain).
-    stopWhen: [stepCountIs(MAX_STEPS), designSettled(design), heldAgain, ({ steps }) => spent(steps) >= budget],
-    prepareStep: () => {
+    // others end a turn that has spent its budget, or its close past it (closer), or wrote on
+    // through a hold (heldAgain).
+    stopWhen: [stepCountIs(MAX_STEPS), designSettled(design), heldAgain, ({ steps }) => close.stop(steps.length, spent(steps))],
+    // Each request carries the wrap-up once it is told: the SDK builds the next request's messages
+    // on this one's, so it is there from the first request after it, and told() leaves it once.
+    prepareStep: ({ messages: out }) => {
       const next = pick()
-      sent = 'model' in next ? build : meta.params?.effort
-      return next
+      sent = 'model' in next ? buildEffort : meta.params?.effort
+      return plan.closing ? { ...next, messages: close.told(out) } : next
     },
     onStepEnd: async (step) => {
-      await keep(step)
       // The SDK calls this for exactly the steps it then puts in `result.steps` (ai 7.0.107).
-      await book(costOf([step]))
-      await trace(dir, stepLine(step, { ...run, step: ++stepNo, model, effort: sent }))
+      const usd = costOf([step])
+      paid += usd
+      // Before keep(), so the chat.json this step leaves already holds the wrap-up it carries.
+      close.after(usd, paid + lookCost, ++stepNo, step.response.messages)
+      await keep(step)
+      await book(usd)
+      const line = stepLine(step, { ...run, step: stepNo, model, effort: sent })
+      await trace(dir, close.id && step.toolResults.some((r) => r.toolCallId === close.id) ? { ...line, wrapUp: true } : line)
     },
     // The SDK's default handler is console.error(error), so every abort dumped a whole
     // DOMException into the journal. An abort is how a turn is meant to end here.
@@ -381,7 +450,10 @@ export async function chat(slug: string, message: string, ask?: string): Promise
       if (note) send({ type: 'note', text: note })
 
       tell = (a) => send({ type: 'activity', ...a })
-      spend = (usd) => send({ type: 'spent', usd })
+      spend = (usd) => {
+        const into = counting()
+        send({ type: 'spent', usd, ...(into && { build: into.spent }) })
+      }
 
       const subject = message.replace(/\s+/g, ' ').trim().slice(0, 60)
       // The turn's number once the tally has it, and whether its commit is made: what fails after
@@ -410,10 +482,17 @@ export async function chat(slug: string, message: string, ask?: string): Promise
         const cost = spent(steps ?? [])
         // Said under the turn and kept, as the cut is: the note the turn ends on, if any — the
         // first of these that applies — and which one it was, for the trace.
-        const notes = { cut, held: heldStopNote(steps ?? []), budget: overBudgetNote(steps ?? [], cost, budget), steps: outOfStepsNote(steps ?? []) }
+        const notes = {
+          cut,
+          held: heldStopNote(steps ?? []),
+          budget: overBudgetNote(steps ?? [], cost, limit, { plan: plan.was, closed: !!plan.closing, build: counting() }),
+          steps: outOfStepsNote(steps ?? []),
+        }
         const stop = (Object.keys(notes) as (keyof typeof notes)[]).find((k) => notes[k])
         const ending = stop ? notes[stop] : null
-        // Its cost is already in the tally: book() put each request's there as it landed.
+        // Its cost is already in the tally: book() put each request's there as it landed. The
+        // build's figure is on disk before the checkpoint commits it.
+        await saving
         const tally = await updateMeta(slug, (m) => ({ turns: m.turns + 1 }))
         numbered = tally.turns
         // Examples left waiting with two passed: the person picks between those (design.ts).
@@ -430,7 +509,7 @@ export async function chat(slug: string, message: string, ask?: string): Promise
         if (responseMessages.length) {
           await writeJson(chatPath, [
             ...messages,
-            ...responseMessages,
+            ...close.told(responseMessages),
             ...(cut ? unrun(responseMessages) : []),
             ...(ending ? [{ role: 'user' as const, content: ending }] : []),
           ])
@@ -461,6 +540,9 @@ export async function chat(slug: string, message: string, ask?: string): Promise
           model,
           gate: meta.gate ?? 'step',
           budget,
+          // What stopped it on money: Spend per message, or what was left of the build's ceiling.
+          limit,
+          ...(building && build && { build: { ceiling: build.ceiling, spent: build.spent } }),
           params: meta.params,
           design: design.phase,
           steps: steps?.length ?? 0,
@@ -569,13 +651,26 @@ export function outOfStepsNote(
  * The note for a turn its budget stopped, or null: it spent `spent` of `budget` and its last
  * step went on to call a tool, other than to ask. One that finished on its own, or asked,
  * ended for that, whatever it cost.
+ *
+ * Mid-plan — `plan` has a step not done — the note says where the plan got to (buildStopNote),
+ * and a turn told to close (`closed`, closer) gets it though it ended on its own words: that is
+ * what the close is for. Not when it asked, which it ended for. With no plan, or every step done,
+ * it is the note it always was. A build's message (`build`, build.ts) is stopped by what is left of
+ * its ceiling, `budget` here, and says what the build has spent of the ceiling.
  */
 export function overBudgetNote(
   steps: readonly { finishReason: string; toolCalls: readonly { toolName: string }[] }[],
   spent: number,
   budget: number,
+  { plan = null, closed = false, build = null }: { plan?: Plan | null; closed?: boolean; build?: { ceiling: number; spent: number } | null } = {},
 ): string | null {
+  if (plan?.steps.some((s) => s.status !== 'done') && (closed ? !endsOnAsk(steps) : spent >= budget && midWork(steps))) {
+    return build ? buildStopNote(plan, build.spent, build.ceiling, true) : buildStopNote(plan, spent, budget)
+  }
   if (spent < budget || !midWork(steps)) return null
+  if (build) {
+    return `⚠ The build spent $${build.spent.toFixed(2)} of its ${dollars(build.ceiling)} and stopped partway through. Send “continue” and it picks up where it left off.`
+  }
   return (
     `⚠ The builder spent $${spent.toFixed(2)} of the ${dollars(budget)} one message may spend and stopped partway ` +
     `through. Send “continue” for another ${dollars(budget)}, or raise Spend per message in More › Harness.`
@@ -589,16 +684,16 @@ export function overBudgetNote(
  * now one request. Each step is whole — the calls and their results — so what is on disk is
  * always a conversation the next turn can send, and a reload mid-turn shows the progress.
  * ponytail: a killed turn's commit and turn count are still lost; its files wait for the next
- * turn's outside-edits note.
+ * turn's outside-edits note. `shown`: the steps as the model was sent them (closer's wrap-up).
  */
-export function keepSteps(path: string, messages: readonly ModelMessage[]) {
+export function keepSteps(path: string, messages: readonly ModelMessage[], shown = (m: ModelMessage[]) => m) {
   const kept: ModelMessage[] = []
   return async ({ response }: { response: { messages: readonly ModelMessage[] } }) => {
     kept.push(...response.messages)
     try {
       // The first turn of a project made by name can get here before anything made it.
       await mkdir(dirname(path), { recursive: true })
-      await writeJson(path, [...messages, ...kept, ...unrun(kept)])
+      await writeJson(path, [...messages, ...shown(kept), ...unrun(kept)])
     } catch (e) {
       // The SDK swallows what this throws; the turn's own save at its end tries again.
       console.error(`[agent] ${path}:`, (e as Error).message)

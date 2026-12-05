@@ -1,0 +1,28 @@
+[Unit]
+Description=apps-builder gateway — one port on dc0 to every issue's instance (is-<N>.ab-dev.example.net)
+After=network-online.target
+Wants=network-online.target
+
+# Retry forever, as dev's unit: systemd's default limiter (5 starts / 10s) turns a
+# fast-crashing service into a permanent outage.
+StartLimitIntervalSec=0
+
+# Alert to ntfy on infra02 when this unit fails.
+OnFailure=notify-failure@%n.service
+
+[Service]
+# main's, whatever an issue's branch holds: ~/Codes/apps-builder stays on a clean main, and
+# merge-stack.sh fast-forwards it. A change to scripts/gateway.ts reaches this process only
+# by `systemctl --user restart apps-builder-gateway` after its merge.
+WorkingDirectory=%h/Codes/apps-builder
+
+# No EnvironmentFile, as dev's unit: bun loads ./.env, dev's, for AB_ORIGIN_SECRET and
+# AB_PREVIEW_SECRET, which every issue's instance shares. Its port is AB_GATEWAY_PORT,
+# 8799 by default: dev's PORT and PREVIEW_PORT in that file are not this one's.
+Environment=PATH=%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.bun/bin/bun scripts/gateway.ts
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

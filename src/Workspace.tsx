@@ -3,15 +3,17 @@ import Artefacts from './Artefacts'
 import Chat from './Chat'
 import ChatEdge, { CHAT_DEFAULT, chatWidth, storedWidth } from './ChatEdge'
 import Chips, { PANE, PANES, type Pane } from './Chips'
-import Files from './Files'
+import Code from './Code'
 import History from './History'
 import { ProjectMore, type Section } from './More'
 import ThemeToggle from './ThemeToggle'
-import { type ExampleId, type Project, json } from './api'
+import { type Credit, type ExampleId, type Project, json } from './api'
+import { creditTitle, known, money } from './format'
 import { CloseIcon, DesktopIcon, ExternalIcon, MobileIcon, ReloadIcon, TabletIcon } from './icons'
 import { ACTION, GROUP, OFF, ON } from './ui'
 import { send } from './chatStore'
 import { useChat } from './hooks'
+import { isBuildStop } from '../shared/build'
 
 /**
  * The frame is sized in CSS pixels, so the app inside lays out at that viewport and its
@@ -72,10 +74,9 @@ const SLIDE_SIDE = 'duration-400 ease-out motion-reduce:transition-none'
 /** How long the reveal waits for the first build to load before it slides in anyway. */
 const LOAD_WAIT_MS = 2000
 
-const money = (usd: number) => (usd >= 0.01 ? `$${usd.toFixed(2)}` : `$${usd.toFixed(4)}`)
-
 export default function Workspace({
   project,
+  credit,
   busy,
   error,
   onBack,
@@ -84,6 +85,9 @@ export default function Workspace({
   onStop,
 }: {
   project: Project
+  /** The credit left on OpenRouter, shown after the project's spend while it is known, and the
+   *  composer's warning when it is less than one message may spend. */
+  credit: Credit | null
   busy: boolean
   error: string | null
   onBack: () => void
@@ -116,6 +120,9 @@ export default function Workspace({
   /** Mount the code pane once it has been asked for, then only hide it — same reason
    *  the iframe is never unmounted: remounting throws away the editor and the fetch. */
   const [codeSeen, setCodeSeen] = useState(false)
+  /** What History's Changes asked the code pane to show: a version, or null for the newest. A new
+   *  object each press, so pressing the same row again brings Changes back. */
+  const [changesOf, setChangesOf] = useState<{ sha: string | null } | null>(null)
   /** Bumped by the reload button, which is the one time remounting the frame is the point. */
   const [reloads, setReloads] = useState(0)
   /** px, or null for CHAT_DEFAULT. */
@@ -127,6 +134,16 @@ export default function Workspace({
   // settles. The number, not the state: a snapshot of the state is new with every `thought`,
   // four times a second, and would redraw the whole workspace with it.
   const usd = useChat(slug, (s) => s.usd)
+  /**
+   * The note a build its money stopped mid-plan ended on (shared/build.ts), while it is the chat's
+   * newest turn: from that turn's end to the next one's start. Above the preview too, where the
+   * person judges the result — run A's single Body tab read as the whole build (#112). The text,
+   * so the workspace redraws only when it comes or goes.
+   */
+  const stopped = useChat(slug, (s) => {
+    const t = s.turns.at(-1)
+    return !s.busy && t?.role === 'user' && t.note && isBuildStop(t.text) ? t.text : null
+  })
   const size = FORM_FACTORS[device]
   const previewControls = asBuilt && project.running && tab === 'preview'
   /**
@@ -311,6 +328,14 @@ export default function Workspace({
           >
             {money(Math.max(project.usd, usd))}
           </span>
+          {/* From md: on a phone the bar is full (390 of 390 px), and the projects screen shows it.
+              It does not move with the turn, as the spend does: OpenRouter books a turn one to two
+              minutes late, and App reads it again then. */}
+          {known(credit) && (
+            <span className="hidden md:inline shrink-0 text-sm font-mono opacity-45" title={creditTitle(credit)}>
+              · {money(credit.left)} left
+            </span>
+          )}
         </div>
 
         {/* Three columns, the outer two equal, so the middle one is centred on the preview
@@ -405,6 +430,7 @@ export default function Workspace({
           <Chat
             key={slug}
             project={project}
+            credit={credit}
             onView={(id) => {
               setViewing(id)
               setReadTimes(0)
@@ -468,14 +494,24 @@ export default function Workspace({
           {codeSeen && (
             <div className={tab === 'code' ? 'flex-1 min-h-0 p-2 md:p-4' : 'hidden'}>
               <div className="h-full flex flex-col overflow-hidden rounded-xl border border-current/10 bg-paper">
-                <Files key={slug} slug={slug} />
+                <Code key={slug} slug={slug} show={changesOf} />
               </div>
             </div>
           )}
 
           {/* Unmounted when hidden, unlike the code pane: it holds one fetch and no editor,
               and coming back to a stale timeline would be worse than refetching it. */}
-          {tab === 'history' && <History key={slug} slug={slug} onChange={onChange} />}
+          {tab === 'history' && (
+            <History
+              key={slug}
+              slug={slug}
+              onChange={onChange}
+              onChanges={(sha) => {
+                setChangesOf({ sha })
+                reach('code')
+              }}
+            />
+          )}
 
           {/* Unmounted when hidden, as History is, for the same reason: one fetch, and a
               stale spec would be worse than refetching it. */}
@@ -496,6 +532,12 @@ export default function Workspace({
             <div className="flex-1 min-h-0 p-2 md:p-4">
               <ProjectMore key={slug} project={project} onChange={onChange} section={section} onSection={setSection} />
             </div>
+          )}
+
+          {asBuilt && tab === 'preview' && stopped && (
+            <p className="mx-2 mt-2 shrink-0 rounded-xl bg-amber-500/10 px-3 py-2 text-sm text-amber-700 wrap-anywhere md:mx-4 md:mt-4 dark:text-amber-400">
+              {stopped}
+            </p>
           )}
 
           {framed ? (

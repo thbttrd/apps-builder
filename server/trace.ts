@@ -35,7 +35,15 @@ type TracedStep = {
   content: readonly { type: string; toolCallId?: string }[]
 }
 
-type Tool = { name: string; path?: string; ms?: number; refused?: true; error?: true; flags?: string[] }
+/** `done` of `of`: how far an update_plan the tool saved said the plan had got (estimate.ts reads it). */
+type Tool = { name: string; path?: string; ms?: number; refused?: true; error?: true; flags?: string[]; done?: number; of?: number }
+
+/** An update_plan's steps done, of how many: a plan step's cost is read off the lines between two. */
+function planned(input: unknown): { done?: number; of?: number } {
+  const steps = (input as { steps?: unknown } | null)?.steps
+  if (!Array.isArray(steps)) return {}
+  return { done: steps.filter((s: { status?: unknown } | null) => s?.status === 'done').length, of: steps.length }
+}
 
 /** The same for every line of one turn. */
 export type Run = { run: string; turn: number }
@@ -98,6 +106,7 @@ export function stepLine(s: TracedStep, at: Run & { step: number; model: string;
       ...(refused(out) ? { refused: true as const } : {}),
       ...(failed.has(c.toolCallId) ? { error: true as const } : {}),
       ...(c.toolName === 'check_app' && typeof out === 'string' ? { flags: flagsOf(out) } : {}),
+      ...(c.toolName === 'update_plan' && !refused(out) ? planned(c.input) : {}),
     }
   })
   return {

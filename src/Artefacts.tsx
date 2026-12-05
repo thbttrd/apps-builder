@@ -2,7 +2,9 @@ import type { DesignBrief, ExampleId, Plan } from './api'
 import { DesignDoc } from './DesignDoc'
 import { DesignViewer, Section, useArtefacts } from './Designs'
 import Swatches from './Swatches'
+import { useChat } from './hooks'
 import { LABEL } from './ui'
+import { dollars } from '../shared/settings'
 
 /**
  * What the builder has written down about the app: its spec and its build plan, as it last
@@ -33,6 +35,9 @@ export default function Artefacts({
   const plan = saved?.plan
   const design = saved?.design ?? null
   const examples = saved?.examples ?? null
+  // The build's figure as the running turn books it, step by step, over what the last fetch read.
+  const live = useChat(slug, (s) => (s.busy ? s.buildUsd : null))
+  const build = saved?.build ? { ...saved.build, spent: live ?? saved.build.spent } : null
   return (
     <div className="@container flex-1 min-h-0 overflow-y-auto p-3 md:p-4">
       {error && <p className="mb-3 text-sm text-red-500">{error}</p>}
@@ -45,7 +50,7 @@ export default function Artefacts({
         <article className="mx-auto max-w-3xl space-y-6 rounded-xl border border-current/10 bg-paper p-4 md:p-6">
           {/* The plan first once there is one: during a build it is what moves, and under a
               spec of eight edge cases it was a scroll away on a 900 px screen. */}
-          {plan && <Steps plan={plan} />}
+          {plan && <Steps plan={plan} build={build} />}
           {/* DESIGN.md next: while the person reads it there is no plan yet, so it is on top;
               once approved it is what the build is held to. */}
           {examples?.doc && (
@@ -167,19 +172,28 @@ const MARK = {
 /** The plan, a row a step: its mark, its title and its contract. `current`, the step in
  *  progress unless said otherwise, is the page's current step, for a screen reader as for the
  *  eye. The chat draws it too, above a gate's question, framing the step that question asks
- *  about and none when it asks about the whole plan. */
+ *  about and none when it asks about the whole plan. `build`: the ceiling it is built within and
+ *  what it has spent, beside the count, in Artefacts (server/build.ts). */
 export function Steps({
   plan,
   current = plan.steps.findIndex((s) => s.status === 'doing'),
+  build = null,
 }: {
   plan: Plan
   current?: number
+  build?: { ceiling: number; spent: number } | null
 }) {
   const done = plan.steps.filter((s) => s.status === 'done').length
   return (
     <section className="space-y-2">
       <h2 className="text-lg font-semibold">
         Plan <span className="text-sm font-normal opacity-60">· {done} of {plan.steps.length} done</span>
+        {build && (
+          <span className="text-sm font-normal tabular-nums opacity-60" title="what the build has spent of the ceiling chosen on the plan's card">
+            {' '}
+            · ${build.spent.toFixed(2)} of {dollars(build.ceiling)}
+          </span>
+        )}
       </h2>
       <ol className="space-y-2">
         {plan.steps.map((s, i) => {

@@ -434,3 +434,19 @@ test('project.json', async () => {
   const tracked = Bun.spawnSync(['git', 'ls-files'], { cwd: repo }).stdout.toString().trim().split('\n')
   check(!!turn && !!edit && tracked.join() === 'b.ts,package.json', `checkpoints leave writeJson's temporary out: ${tracked}`)
 })
+
+test("Build at the planned effort: the switch off is stored as absent, a value that is not a boolean is refused, and readMeta keeps it through a turn's write", async () => {
+  check(
+    settingsPatch({ plannedEffort: true })!({}).plannedEffort === true && settingsPatch({ plannedEffort: false })!({ plannedEffort: true }).plannedEffort === undefined,
+    'planned effort: on is stored, off goes back to absent, as design’s off does',
+  )
+  check(refuses({ plannedEffort: 'yes' }, settingsPatch) && refuses({ plannedEffort: 1 }, settingsPatch), 'planned effort: "yes" and 1 refused')
+  await mkdir(join(TMP, 'planned-demo'), { recursive: true })
+  await Bun.write(join(TMP, 'planned-demo', 'package.json'), '{}')
+  await updateMeta('planned-demo', { plannedEffort: true, usd: 0, turns: 0 })
+  // A turn's closing write puts back what readMeta returned: a key it does not name is erased.
+  await updateMeta('planned-demo', { usd: 1.5, turns: 1 })
+  const meta = await readMeta('planned-demo')
+  check(meta.plannedEffort === true && meta.turns === 1, `planned effort: kept through a turn's write -> ${JSON.stringify(meta)}`)
+  await rm(join(TMP, 'planned-demo'), { recursive: true, force: true })
+})

@@ -29,7 +29,7 @@ export const dollars = (b: number) => (Number.isInteger(b) ? `$${b}` : `$${b.toF
 
 /**
  * Absent keys are the defaults: the house model and describer, the model's own parameters,
- * gate 'step', no design proposal, DEFAULT_BUDGET. `lookModel` describes screenshots for a `model` that cannot
+ * gate 'step', no design proposal, DEFAULT_BUDGET, a build at less than the planned effort. `lookModel` describes screenshots for a `model` that cannot
  * see images; `params` are the model's parameters (params.ts).
  */
 export type Settings = {
@@ -41,6 +41,8 @@ export type Settings = {
   design?: boolean
   /** Spend per message, in dollars; absent is DEFAULT_BUDGET. */
   budget?: Budget
+  /** Build at the planned effort: a build's requests go out at `params.effort`, not at less (buildEffortOf). */
+  plannedEffort?: boolean
 }
 
 /**
@@ -55,6 +57,7 @@ export type SettingsChange = {
   gate?: Gate
   design?: boolean
   budget?: Budget
+  plannedEffort?: boolean
 }
 
 /**
@@ -90,6 +93,13 @@ export function settingsPatch(body: unknown): ((current: Settings) => Settings) 
     if (typeof b.design !== 'boolean') throw new Error('design must be true or false')
     // Off is the default, so it is stored as absent, as a model set back to the house one is.
     set.design = b.design || undefined
+    changed = true
+  }
+  if (b.plannedEffort !== undefined) {
+    if (typeof b.plannedEffort !== 'boolean') throw new Error('plannedEffort must be true or false')
+    // Off is the default, stored as absent, as design's off is: the default may change once a paid
+    // comparison says building at the planned effort pays (#117).
+    set.plannedEffort = b.plannedEffort || undefined
     changed = true
   }
   if (b.budget !== undefined) {

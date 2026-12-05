@@ -19,6 +19,9 @@ export default defineConfig(({ mode }) => {
   // Set only on the box that serves apps-builder.dev.example.net. Unset — the normal case,
   // including a laptop — leaves vite on localhost with its default same-origin HMR.
   const devHost = env.AB_DEV_HOST
+  // Set on an issue's instance (127.0.0.1): vite listens there only, as the API and the dispatcher do
+  // (server/api.ts), and its /api proxy goes there. Wins over devHost's every interface.
+  const bind = env.AB_BIND_ADDRESS
 
   // Every request must carry the X-Origin-Auth the SSO proxy stamps after SSO (server/origin.ts),
   // the same gate the API applies. Registered in the hook itself, not a returned post-hook,
@@ -47,12 +50,14 @@ export default defineConfig(({ mode }) => {
     build: { outDir: 'dist/client', emptyOutDir: true },
     server: {
       port: Number(env.VITE_PORT || 5173),
-      proxy: { '/api': `http://127.0.0.1:${apiPort}` },
+      proxy: { '/api': `http://${bind || '127.0.0.1'}:${apiPort}` },
+      ...(bind && { host: bind }),
       ...(devHost && {
         // Traefik reaches this from the proxy, so localhost-only is not enough. ufw scopes the
         // port to 192.168.100.43, but containers and the VPN bypass ufw: originGate is
-        // the actual boundary.
-        host: true,
+        // the actual boundary. An issue's instance is reached through the gateway on
+        // loopback instead: its bind wins.
+        host: bind || true,
         allowedHosts: [devHost],
         // Without this the HMR client dials ws://<host>:5173 from the browser and hangs:
         // the page is served over TLS on 443 and 5173 is not open to the world.

@@ -2,7 +2,7 @@ import type { SVGProps } from 'react'
 
 /**
  * The glyphs the header bars and the chat need, drawn here rather than pulled from an icon
- * package: nineteen of them is still less code than the dependency, and inline SVG inherits
+ * package: twenty-two of them is still less code than the dependency, and inline SVG inherits
  * `currentColor`, so they ride the same opacity transition as the text buttons beside
  * them for free.
  *
@@ -189,6 +189,35 @@ export function CloseIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <svg {...stroke} {...props}>
       <path d="M18 6 6 18M6 6l12 12" />
+    </svg>
+  )
+}
+
+/** A card's commands (Menu.tsx): three dots, filled so they read at 16 px, as iOS and macOS draw "more". */
+export function DotsIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg {...stroke} {...props}>
+      <circle cx="5" cy="12" r="1.5" fill="currentColor" />
+      <circle cx="12" cy="12" r="1.5" fill="currentColor" />
+      <circle cx="19" cy="12" r="1.5" fill="currentColor" />
+    </svg>
+  )
+}
+
+/** The dashboard's way to the trash: a bin with its lid, as every system draws it. */
+export function TrashIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg {...stroke} {...props}>
+      <path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+    </svg>
+  )
+}
+
+/** A folder tile, beside its name where a card has its running dot. */
+export function FolderIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg {...stroke} {...props}>
+      <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
     </svg>
   )
 }

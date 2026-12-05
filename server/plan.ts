@@ -3,7 +3,7 @@
  * update_plan answers, the plan a question shows, the effort a step is built at, and what stops
  * a turn that writes through a hold.
  */
-import type { LanguageModel } from 'ai'
+import type { LanguageModel, ModelMessage } from 'ai'
 import { z } from 'zod'
 import { isAsk } from '../shared/ask'
 import type { Effort } from '../shared/params'
@@ -90,7 +90,11 @@ export type AskedPlan = Plan & { next?: number }
  */
 const SHOWN = 'The person sees the plan above your question, every step with its contract, so do not repeat it there.'
 
-export function gateOf(gate: Gate, was: Plan | null, now: Plan): { hold: boolean; say: string } {
+/**
+ * `build`: the hold asks whether to build — the plan, or a step of it — and not whether a finished
+ * one is right, so its card carries the build's ceilings, or what is left of one (planCard).
+ */
+export function gateOf(gate: Gate, was: Plan | null, now: Plan): { hold: boolean; say: string; build?: true } {
   const done = (p: Plan | null) => p?.steps.filter((s) => s.status === 'done').length ?? 0
   const i = stepAt(now)
   const next = now.steps[i]
@@ -115,6 +119,7 @@ export function gateOf(gate: Gate, was: Plan | null, now: Plan): { hold: boolean
   const ask = (what: string) => ({
     hold: true,
     say: `Plan saved. Stop here: call ask_user now. Nothing more can be written until they answer. ${what}`,
+    build: true as const,
   })
   const changed =
     !was || was.steps.length !== now.steps.length || now.steps.some((s, k) => s.title !== was.steps[k]!.title)
@@ -196,7 +201,92 @@ export function heldStopNote(steps: readonly (Refused & { toolCalls: readonly { 
   return '⚠ The plan is waiting for your go and the builder kept writing instead of asking, so the turn stopped. Say “go”, or what to change, and it carries on.'
 }
 
-export type Hold = { was: Plan | null; held: boolean }
+/**
+ * `closing`: the money is nearly spent, and the builder has been told to close (closer). From then
+ * on writes are refused, as under a hold, and update_plan answers CLOSE_PLAN. `toBuild`: the hold
+ * asks whether to build (gateOf's `build`), so its question is the plan's card (planCard).
+ */
+export type Hold = { was: Plan | null; held: boolean; closing?: boolean; toBuild?: boolean }
+
+/**
+ * What the builder is told, on the end of a tool result, once the money left is under its dearest
+ * request: the turn ends on its own words and a plan that says where it stopped, not on a step cut
+ * off mid-write. Run A of the character creator (2026-11-30) ended on the budget's note inside
+ * step 1, with no word from the builder, and the preview read as the result.
+ */
+export const WRAP_UP =
+  '\n\nStop building now: this message has nearly spent what it may. Send update_plan with the plan ' +
+  'as it stands, a step done only if it is, then write your closing message: say what is built and ' +
+  'what is left. Write no more files.'
+
+/** What write_file, edit_file, delete_file and add_service answer once the builder was told to close. */
+export const CLOSING =
+  'Not written: building has stopped, because this message has nearly spent what it may. Send ' +
+  'update_plan with the plan as it stands, then write your closing message: what is built and what is left.'
+
+/** What update_plan answers once the builder was told to close. */
+export const CLOSE_PLAN = 'Plan saved. Now write your closing message: what is built and what is left. Call no more tools.'
+
+/** How many requests the close may make after the one that was told: update_plan, the closing words, a spare. */
+const CLOSE_STEPS = 3
+
+type ToolMessage = Extract<ModelMessage, { role: 'tool' }>
+type Output = Extract<ToolMessage['content'][number], { type: 'tool-result' }>['output']
+
+/** A tool result's output with the wrap-up on its end, as text whatever it was. */
+function wrapped(output: Output): Output {
+  if (output.type === 'text' || output.type === 'error-text') {
+    return output.value.endsWith(WRAP_UP) ? output : { ...output, value: output.value + WRAP_UP }
+  }
+  if (output.type === 'json' || output.type === 'error-json') return { type: 'text', value: JSON.stringify(output.value) + WRAP_UP }
+  if (output.type === 'content') {
+    const last = output.value.at(-1)
+    return last?.type === 'text' && last.text.endsWith(WRAP_UP) ? output : { ...output, value: [...output.value, { type: 'text', text: WRAP_UP.trim() }] }
+  }
+  return { type: 'text', value: WRAP_UP.trim() }
+}
+
+/**
+ * A turn's close on money, as streamText's hooks see it. After each request (`after`, from
+ * onStepEnd), the turn knows its dearest request so far; once what is left of `limit` is under it
+ * and the plan has a step not done, the builder is told to close, on the end of that request's last
+ * tool result (`told`, which prepareStep and chat.json apply), and `plan.closing` refuses its writes.
+ *
+ * `stop` is the turn's stop on money: the limit until the close was told, then CLOSE_STEPS more
+ * requests, so the close runs past the limit rather than being cut by it. Keeping the dearest
+ * request back is not a promise the close fits (the owner's answer to #112's question 3): a dearer
+ * request than any so far, or a builder that takes all three, ends over the limit.
+ */
+export function closer(plan: Hold, limit: number) {
+  let dearest = 0
+  let told: { id: string; after: number } | undefined
+  return {
+    after(cost: number, spent: number, steps: number, messages: readonly ModelMessage[]) {
+      dearest = Math.max(dearest, cost)
+      // Not under a hold: the turn is to end on its question, and writes are refused already.
+      if (told || plan.held || limit - spent >= dearest || !plan.was?.steps.some((s) => s.status !== 'done')) return
+      // A request with no tool result ended the turn on its words, or on a question: there is no next.
+      const id = messages.flatMap((m) => (m.role === 'tool' ? m.content : [])).findLast((p) => p.type === 'tool-result')?.toolCallId
+      if (!id) return
+      told = { id, after: steps }
+      plan.closing = true
+    },
+    /** The id of the tool call whose result carries the wrap-up, for its trace line. */
+    get id() {
+      return told?.id
+    },
+    told<M extends ModelMessage>(messages: readonly M[]): M[] {
+      if (!told) return [...messages]
+      const id = told.id
+      return messages.map((m) =>
+        m.role !== 'tool'
+          ? m
+          : { ...m, content: m.content.map((p) => (p.type === 'tool-result' && p.toolCallId === id ? { ...p, output: wrapped(p.output) } : p)) },
+      )
+    },
+    stop: (steps: number, spent: number) => (told ? steps - told.after >= CLOSE_STEPS : spent >= limit),
+  }
+}
 
 /**
  * streamText's prepareStep: before each request, the build effort while the plan has a step not

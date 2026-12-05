@@ -1,0 +1,34 @@
+[Unit]
+Description=apps-builder (%i) — the worktree apps-builder-%i, at %i.ab-dev.example.net through the gateway
+After=network-online.target
+Wants=network-online.target
+
+# An issue's instance, dev's recipe again (deploy/apps-builder-dev.service): `bun scripts/instance.ts
+# up <N>` installs this template, writes the worktree's .env and starts apps-builder-dev@is-<N>;
+# `down <N>` stops and disables it. %i is is-<N>.
+
+# Retry forever: systemd's default limiter (5 starts / 10s) turns a fast-crashing
+# service into a permanent outage.
+StartLimitIntervalSec=0
+
+# Alert to ntfy on infra02 when this unit fails.
+OnFailure=notify-failure@%n.service
+
+[Service]
+# The issue's worktree, live, as dev serves ~/Codes/apps-builder: whatever branch is
+# checked out there is what this instance serves.
+WorkingDirectory=%h/Codes/worktrees/apps-builder-%i
+
+# No EnvironmentFile: bun loads ./.env, the one `instance up` wrote, and vite.config.ts
+# reads the same file. Its ports, names, projects directory and preview image are the
+# instance's own; it listens on 127.0.0.1 only (AB_BIND_ADDRESS), reached through the gateway.
+Environment=PATH=%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.bun/bin/bun run dev
+Restart=always
+RestartSec=10
+
+# As dev's: the default control-group kill takes the whole tree down, and the API
+# stops its own pods on SIGTERM. Do not set KillMode=process.
+
+[Install]
+WantedBy=default.target

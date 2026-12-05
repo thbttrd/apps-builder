@@ -15,7 +15,7 @@ import { smoke } from './browser-smoke'
 import type { VersionInfo } from '../server/version'
 import { tools } from '../server/tools'
 import { checkApp } from '../server/pilot'
-import { checkpoint, noteOutsideEdits } from '../server/git'
+import { type Changes, checkpoint, noteOutsideEdits } from '../server/git'
 import { refused } from '../server/origin'
 import { TRACE, trace } from '../server/trace'
 import { MAX_BYTES, RelayError, isPrivate, relayFetch } from '../server/fetch-relay.mjs'
@@ -98,6 +98,13 @@ const server = Bun.spawn([process.execPath, 'server/api.ts'], {
     AB_ORIGIN_SECRET: ORIGIN,
     AB_PROJECTS_DIR: PROJECTS,
     AB_PREVIEW_DOMAIN: '',
+    // dev's form of a preview's host: an issue's worktree has its own suffix in its .env, read by this
+    // script too, and every Host below is <slug>.preview.localhost. Its cookie domain neither: the
+    // browser smoke's cookie is for 127.0.0.1.
+    AB_PREVIEW_SUFFIX: '',
+    COOKIE_DOMAIN: '',
+    // Loopback only: the secrets above are in this file, and the LAN must not reach them while it runs.
+    AB_BIND_ADDRESS: '127.0.0.1',
     AB_PREVIEW_IMAGE: PREVIEW_IMAGE,
     AB_BROWSER_CDP: CDP,
     HOME: chromelessHome,
@@ -113,7 +120,14 @@ const server = Bun.spawn([process.execPath, 'server/api.ts'], {
   stderr: 'inherit',
 })
 
+// This machine's LAN address, and a listener on every interface there. The server is bound to 127.0.0.1, so
+// its own ports are refused on the LAN to anyone: the pods' egress checks below try this one instead, which
+// answers there to anything that can reach it.
+const LAN = Bun.spawnSync(['ip', '-4', 'route', 'get', '1.1.1.1']).stdout.toString().match(/\bsrc (\S+)/)?.[1]
+const decoy = Bun.serve({ port: 0, fetch: () => new Response('reached') })
+
 async function cleanup() {
+  decoy.stop(true)
   server.kill()
   cdpBrowser.kill()
   await rm(browserProfile, { recursive: true, force: true })
@@ -175,6 +189,23 @@ try {
     s.onerror = () => resolve(false)
   })
   check(!upgradedBare, 'an HMR upgrade without the cookie is refused')
+  // And nothing off this machine gets that far: bound to 127.0.0.1 (AB_BIND_ADDRESS, as an issue's instance
+  // is), both ports refuse a connection on the LAN address, whatever the firewall says.
+  const reach = (host: string, port: number) =>
+    new Promise<string>((resolve) => {
+      const s = connect(port, host, () => (s.destroy(), resolve('open')))
+      s.on('error', (e: NodeJS.ErrnoException) => resolve(e.code ?? e.message))
+      s.setTimeout(2000, () => (s.destroy(), resolve('timeout')))
+    })
+  const decoyOnLan = LAN ? await reach(LAN, decoy.port!) : 'no LAN address to try'
+  for (const port of [PORT, PREVIEW_PORT]) {
+    const local = await reach('127.0.0.1', port)
+    const away = LAN ? await reach(LAN, port) : 'no LAN address to try'
+    check(
+      local === 'open' && away === 'ECONNREFUSED' && decoyOnLan === 'open',
+      `bound to 127.0.0.1, :${port} answers on loopback (${local}) and refuses ${LAN}:${port} (${away}), where a listener on every interface answers (${decoyOnLan})`,
+    )
+  }
 
   // ── version: the three places that carry it have to agree ────────────────
   // They did not, before this check existed — the tree said 0.1.0 while staging ran
@@ -440,10 +471,10 @@ try {
     podEnv.includes('NODE_VERSION=') && /^AB_CONTROL_TOKEN=[0-9a-f]{48}$/m.test(podEnv) && leaked.length === 0,
     `pod: none of apps-builder's environment is in it, only its control token -> ${leaked.map((l) => l.split('=')[0]).join(', ') || 'none'}`,
   )
-  const route = Bun.spawnSync(['ip', '-4', 'route', 'get', '1.1.1.1']).stdout.toString()
-  const lan = route.match(/\bsrc (\S+)/)?.[1] ?? '192.168.100.1'
+  // The decoy, not the server: bound to 127.0.0.1, the server's own ports are refused on the LAN to anyone.
+  const lan = LAN ?? '192.168.100.1'
   const probe = `for (const u of process.argv.slice(1)) await fetch(u, { signal: AbortSignal.timeout(4000) }).then((r) => console.log('REACHED', u, r.status), () => console.log('refused', u))`
-  const egress = await inPod(['node', '--input-type=module', '-e', probe, `http://${lan}:${PORT}/api/health`, `http://host.containers.internal:${PORT}/api/health`, 'https://example.com/'])
+  const egress = await inPod(['node', '--input-type=module', '-e', probe, `http://${lan}:${decoy.port}/`, `http://host.containers.internal:${decoy.port}/`, 'https://example.com/'])
   check(
     egress.split('\n').filter((l) => l.startsWith('refused')).length === 3 && !egress.includes('REACHED'),
     `pod: the LAN (${lan}), the host and the internet all refused from inside -> ${JSON.stringify(egress.trim())}`,
@@ -532,7 +563,7 @@ export default {
     /^PORT=3000$/m.test(serverEnv) && /^REDIS_URL=/m.test(serverEnv) && /^DATABASE_URL=/m.test(serverEnv) && !/^(AB_|OPENROUTER)/m.test(serverEnv),
     `services: the server has its port and its databases, and none of apps-builder's environment -> ${serverEnv.split('\n').filter((l) => /^(PORT|REDIS_URL|DATABASE_URL|AB_|OPENROUTER)/.test(l)).join(' ')}`,
   )
-  const serverEgress = await inServer(['bun', '-e', probe, `http://${lan}:${PORT}/api/health`, `http://host.containers.internal:${PORT}/api/health`, 'https://example.com/'])
+  const serverEgress = await inServer(['bun', '-e', probe, `http://${lan}:${decoy.port}/`, `http://host.containers.internal:${decoy.port}/`, 'https://example.com/'])
   check(
     serverEgress.split('\n').filter((l) => l.startsWith('refused')).length === 3 && !serverEgress.includes('REACHED'),
     `services: the LAN, the host and the internet all refused from the server too -> ${JSON.stringify(serverEgress.trim())}`,
@@ -590,6 +621,18 @@ export default {
   check(
     hitsAfter === '3' && (await dataThere(join(PROJECTS, '.data', moved))) && !(await dataThere(svcData)),
     `services: a rename moves the data, and Redis counts on from where it was -> ${hitsAfter}`,
+  )
+  // The trash keeps the data (trash.ts): under podman it is named by the slug, so it waits aside under the
+  // entry's id, where a new project of the name cannot start on it, and comes back with the project.
+  const binned = (await post(`http://127.0.0.1:${PORT}/api/projects/${moved}/trash`, {})) as { id: string }
+  const asideInTrash = !(await dataThere(join(PROJECTS, '.data', moved))) && (await dataThere(join(PROJECTS, '.data', `.trash-${binned.id}`)))
+  await post(`http://127.0.0.1:${PORT}/api/trash/${binned.id}/put-back`, {})
+  await post(`http://127.0.0.1:${PORT}/api/projects/${moved}/start`, {})
+  await until(async () => (await viaApp(moved, '/api/pg')) === '42', 30_000, 'the app put back from the trash: its server')
+  const hitsBack = await viaApp(moved, '/api/hits')
+  check(
+    asideInTrash && hitsBack === '4',
+    `services: trashed and put back, the app's Postgres still answers 42 and Redis counts on from where it was -> ${asideInTrash} ${hitsBack}`,
   )
   const movedPod = (await specOf(moved)).metadata.name
   // Its preview dies first: gone from `running`, while the server and the databases go on. The
@@ -815,6 +858,10 @@ export default {
     body: JSON.stringify({ message: 'hi' }),
   })
   check(noKey.status === 503, `chat without OPENROUTER_API_KEY -> ${noKey.status}`)
+  // The credit is unknown without a key, and that is an answer, not a failure: the screens show no figure.
+  const noCredit = await fetch(`http://127.0.0.1:${PORT}/api/credit`)
+  const noCreditBody = await noCredit.text()
+  check(noCredit.status === 200 && noCreditBody === '{"left":null}', `credit without OPENROUTER_API_KEY -> ${noCredit.status}, ${noCreditBody === '{"left":null}' ? 'unknown' : noCreditBody}`)
 
   // ── per-project settings: model, rename, spend ───────────────────────────
   const patch = (slug: string, body: unknown) =>
@@ -857,6 +904,9 @@ export default {
     `design: "yes" -> ${badDesign.status}; true is kept beside the gate, false clears it -> ${designOn.gate} ${designOn.design} ${designOff.design}`,
   )
 
+  // Filed before the rename, read after it (folders.ts): the folder is kept beside the projects, by slug.
+  const checkFolder = (await post(`http://127.0.0.1:${PORT}/api/folders`, { project: 'demo-app', name: 'Check folder' })) as { id: string }
+
   // Rename really moves the directory, so the slug — and the preview hostname — change.
   const renamed = (await (await patch('demo-app', { name: 'Renamed App' })).json()) as {
     slug: string
@@ -875,6 +925,29 @@ export default {
   check(atNewHost.ok, `new hostname serves -> ${atNewHost.status}`)
   const atOldHost = await fetch(`http://127.0.0.1:${PREVIEW_PORT}/`, { headers: { host: HOST } })
   check(atOldHost.status === 503, `old hostname -> ${atOldHost.status}`)
+  const filed = ((await (await fetch(`http://127.0.0.1:${PORT}/api/projects`)).json()) as { slug: string; folder?: { id: string; name: string } }[]).find((p) => p.slug === 'renamed-app')?.folder
+  check(
+    filed?.id === checkFolder.id && filed.name === 'Check folder',
+    `folders: a project moved to a folder is listed with it, and still is after its rename -> ${JSON.stringify(filed)}`,
+  )
+  // Ungrouped again: the browser smoke expects it on the dashboard, a card and not in a tile.
+  await fetch(`http://127.0.0.1:${PORT}/api/folders/${checkFolder.id}`, { method: 'DELETE' })
+
+  // The project to take elsewhere (git.ts, archive): after the rename, so it is saved under the new name.
+  // Unpacked with tar, as the person does, in a directory of the projects' that is no slug, so never listed.
+  const tarball = await fetch(`http://127.0.0.1:${PORT}/api/projects/renamed-app/archive`)
+  const unpack = join(PROJECTS, '.archive-check')
+  await Bun.write(join(unpack, 'a.tar.gz'), await tarball.arrayBuffer())
+  const untarred = Bun.spawnSync(['tar', 'xzf', 'a.tar.gz'], { cwd: unpack, stderr: 'ignore' }).exitCode === 0
+  const unpackedHead = untarred ? await git(['rev-parse', 'HEAD'], '.archive-check/renamed-app') : ''
+  check(
+    tarball.headers.get('content-type') === 'application/gzip' &&
+      tarball.headers.get('content-disposition') === 'attachment; filename="renamed-app.tar.gz"' &&
+      unpackedHead !== '' &&
+      unpackedHead === (await git(['rev-parse', 'HEAD'], 'renamed-app')),
+    `GET /archive answers a gzip named renamed-app.tar.gz, and it unpacks to a repository whose HEAD is the project's -> ${tarball.status} ${tarball.headers.get('content-disposition')} ${unpackedHead.slice(0, 7)}`,
+  )
+  await rm(unpack, { recursive: true, force: true })
 
   await post(`http://127.0.0.1:${PORT}/api/projects`, { name: 'other' })
   const clash = await patch('renamed-app', { name: 'other' })
@@ -922,6 +995,9 @@ export default {
   await Bun.write(join(PROJECTS, 'renamed-app', 'public', 'blob.bin'), new Uint8Array([0x89, 0x50, 0x00, 0x01]))
   const binary = (await (await file('public/blob.bin')).json()) as { binary?: boolean; content?: string }
   check(binary.binary === true && binary.content === undefined, 'GET /file marks a binary file binary')
+  // Gone once read, so the save below is a version of Home.tsx alone, as a save is in a project:
+  // it commits whatever is uncommitted.
+  await rm(join(PROJECTS, 'renamed-app', 'public', 'blob.bin'))
 
 
 
@@ -965,6 +1041,15 @@ export default {
   // A hand edit is revertible exactly like a turn, which is why this waited for commits.
   const lastCommit = await git(['log', '-1', '--format=%s'], 'renamed-app')
   check(lastCommit === 'edit: src/Home.tsx', `the edit was checkpointed -> "${lastCommit}"`)
+
+  // What the code pane's Changes view reads: the save just made is the newest version.
+  const changes = (await (await fetch(`http://127.0.0.1:${PORT}/api/projects/renamed-app/changes`)).json()) as Changes
+  const changed = changes.files?.map((f) => `${f.path} +${f.added} -${f.removed}`).join(', ')
+  check(
+    changes.subject === 'edit: src/Home.tsx' && !changes.running && changed?.startsWith('src/Home.tsx +') && changes.files.length === 1 &&
+      changes.files[0]!.lines.some((l) => l?.t === '+' && l.s === '// edited by hand'),
+    `GET /changes answers the newest version: the hand edit, src/Home.tsx alone, with the lines it added -> ${changes.subject}: ${changed}`,
+  )
 
   // ── check_app: what the agent sees of the app it wrote ───────────────────
   // Called in-process against the live vite, no model: every branch of the report is
@@ -1170,7 +1255,7 @@ export default {
   // pane's empty state is an answer, not an error.
   const noSpec = await fetch(`http://127.0.0.1:${PORT}/api/projects/renamed-app/artefacts`).then((r) => r.json())
   check(
-    JSON.stringify(noSpec) === '{"spec":null,"plan":null,"design":null,"examples":null}',
+    JSON.stringify(noSpec) === '{"spec":null,"plan":null,"build":null,"design":null,"examples":null}',
     `artefacts: a project that has saved none answers nulls (${JSON.stringify(noSpec)})`,
   )
   await Bun.write(

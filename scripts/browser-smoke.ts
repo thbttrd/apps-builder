@@ -10,10 +10,12 @@
  * guard against a white page never ran (see the libcups trap in the private design log). Leave a
  * sentence saying otherwise and the next reader re-authorises the skip.
  */
-import { rm } from 'node:fs/promises'
+import { mkdir, rm, utimes } from 'node:fs/promises'
 import { join } from 'node:path'
 import { type Browser, chromium } from 'playwright-core'
 import { chromePath } from '../server/shots'
+import { GO_ON } from '../shared/build'
+import { planCard } from '../server/build'
 
 /** A dozen earlier exchanges, as GET /chat returns them: a history taller than the chat. */
 const EARLIER = `Array.from({ length: 12 }, (_, i) => [
@@ -26,7 +28,7 @@ const EARLIER = `Array.from({ length: 12 }, (_, i) => [
  * check server runs without a key, so GET /chat is told one is set, or the composer stays
  * disabled, and answers the real history under EARLIER, so the chat has room to scroll;
  * POST /chat answers from a stream that the smoke feeds through `window.__say`, one SSE
- * frame per event, and ends with `window.__end`. POST /restore is answered here, as if it
+ * frame per event, and ends with `window.__end`; what it was sent is `window.__sent`. POST /restore is answered here, as if it
  * worked, and GET /chat adds `window.__later` to the history, so the smoke can play a
  * code+chat restore without moving the project. OpenRouter's catalog is answered here too,
  * with the house model and every model a project is set to — the settings checks set one —
@@ -46,6 +48,7 @@ const STUB = `(() => {
     }
     if (!url.endsWith('/chat')) return real(input, init)
     if ((init?.method ?? 'GET') === 'POST') {
+      window.__sent = JSON.parse(init.body)
       const encoder = new TextEncoder()
       const stream = new ReadableStream({
         start: (c) => {
@@ -145,6 +148,14 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
   const ctx = await browser.newContext({ viewport: { width: 800, height: 600 } })
   // The origin header on this origin only, never browser-wide (the design log, *extraHTTPHeaders*).
   await ctx.route(`${new URL(url).origin}/**`, (r) => r.continue({ headers: { ...r.request().headers(), ...headers } }))
+  // GET /api/credit, answered with `credit`, as STUB answers /chat. Here rather than in STUB: App reads
+  // it as the page loads, before STUB is in, and the check server, which has no key, would say unknown.
+  // Registered after the route above, so it is the one that answers. Each screen that opens reads it again.
+  let credit: unknown = { left: 12.34, of: 'account', at: new Date().toISOString() }
+  await ctx.route(`${new URL(url).origin}/api/credit`, (r) => r.fulfill({ json: credit }))
+  /** The credit in the projects header, beside the version, and in the workspace bar, after the spend. */
+  const headerCredit = `document.querySelector('header button[title^="version"] + span[title^="OpenRouter"]')`
+  const barCredit = `document.querySelector('header span[title$="turns"] + span[title^="OpenRouter"]')`
   const page = await ctx.newPage()
   page.on('pageerror', (e) => errors.push(e.message.split('\n')[0]!))
   // console.error calls, as the page makes them. Not Chrome's own lines about a resource that
@@ -181,6 +192,25 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
     await page.mouse.click(x, y)
   }
 
+  // A project of the smoke's own for the trash's checks, made on disk as the first build's checks write
+  // theirs: the one the rest of the smoke opens keeps its running preview, which Delete would stop. Edited
+  // in 2020, so its card is the last, and the first, which the smoke opens, is still that one. A move keeps
+  // a directory's mtime, so the trash and back leave it last.
+  const binned = join(projects, 'trash-smoke')
+  await mkdir(binned, { recursive: true })
+  await Bun.write(join(binned, 'package.json'), '{}')
+  Bun.spawnSync(['git', 'init', '-q'], { cwd: binned })
+  await utimes(binned, new Date('2020-01-01'), new Date('2020-01-01'))
+  // Three more for the drag's checks, named alike so the folder two of them make has a name to find,
+  // and dated before trash-smoke, so the checks before theirs see the dashboard's first row as it was.
+  for (const [i, day] of [[1, '2019-01-03'], [2, '2019-01-02'], [3, '2019-01-01']] as const) {
+    const dir = join(projects, `drag-me-${i}`)
+    await mkdir(dir, { recursive: true })
+    await Bun.write(join(dir, 'package.json'), '{}')
+    Bun.spawnSync(['git', 'init', '-q'], { cwd: dir })
+    await utimes(dir, new Date(day), new Date(day))
+  }
+
   await page.goto(url)
   await read(STUB)
 
@@ -190,6 +220,11 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
   // did not set itself.
   const field = `document.querySelector('input[type="search"]')`
   await until(`!!${field} && !!document.querySelector('li button[aria-label^="open "]')`, 10_000)
+
+  // The credit left on OpenRouter, beside the version, saying what it is when pointed at.
+  await until(`!!${headerCredit}`)
+  const headed = await read(`JSON.stringify([${headerCredit}?.textContent, ${headerCredit}?.title.startsWith('OpenRouter credit left, as of ')])`)
+  check(headed === '["$12.34 left",true]', `browser: the projects header says $12.34 left beside the version (${headed})`)
   const type = (text: string) =>
     read(`((i) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, ${JSON.stringify(text)}); i.dispatchEvent(new Event('input', { bubbles: true })) })(${field})`)
   const hint = `((h) => [h.getAttribute('role'), h.textContent])(document.getElementById(${field}.getAttribute('aria-describedby')))`
@@ -212,6 +247,218 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
   )
   await type('')
   await until(`!${field}.hasAttribute('aria-describedby')`)
+
+  // Every card's commands (Menu.tsx): a ⋯ beside its name, seen with the pointer away from every
+  // card — the × it replaced showed at md and up, which 800 px is, only under the pointer — opening
+  // on Download, Move to folder… (in no folder, so no Remove) and Delete inside the window, its first
+  // item focused. Escape shuts it onto the ⋯.
+  await page.mouse.move(1, 1)
+  const menuButtons = `[...document.querySelectorAll('li button[aria-haspopup="menu"]')]`
+  const seen = `((b) => { const r = b.getBoundingClientRect(), s = getComputedStyle(b); return r.width >= 24 && r.height >= 24 && s.visibility === 'visible' && Number(s.opacity) >= 0.5 })`
+  const everyCard = await read(
+    `JSON.stringify([document.querySelectorAll('li button[aria-label^="open "]').length, ${menuButtons}.filter(${seen}).length, ${menuButtons}[0]?.getAttribute('aria-label')])`,
+  )
+  const [cardCount, seenCount] = JSON.parse(everyCard || '[0, -1]') as [number, number]
+  check(cardCount > 0 && seenCount === cardCount, `browser: every card has a menu button, visible without the pointer over it (${everyCard})`)
+  await tap(`${menuButtons}[0]`)
+  await until(`!!document.querySelector('[role="menu"]')`)
+  const menuOpened = await read(
+    `JSON.stringify(((m) => { const r = m.getBoundingClientRect(); return [[...m.querySelectorAll('[role="menuitem"]')].map((i) => i.textContent.trim()), r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, document.activeElement === m.querySelector('[role="menuitem"]')] })(document.querySelector('[role="menu"]')))`,
+  )
+  check(
+    menuOpened === JSON.stringify([['Download', 'Move to folder…', 'Delete'], true, true]),
+    `browser: and it opens on Download, Move to folder… and Delete, inside the window, focus on the first (${menuOpened})`,
+  )
+  await page.keyboard.press('Escape')
+  await until(`!document.querySelector('[role="menu"]')`)
+  const menuShut = await read(`JSON.stringify([!!document.querySelector('[role="menu"]'), document.activeElement === ${menuButtons}[0]])`)
+  check(menuShut === '[false,true]', `browser: Escape closes the menu onto its button (${menuShut})`)
+
+  // The trash (server/trash.ts, Trash.tsx): Delete in a card's menu asks nothing — a dialog would be
+  // counted here, and dismissed — the card goes and a Trash link says 1; the trash lists it, and Put back
+  // brings the card back and takes the link away. trash-smoke stays for the folders' checks below.
+  const dialogs: string[] = []
+  const onDialog = (d: { message: () => string; dismiss: () => Promise<void> }) => {
+    dialogs.push(d.message())
+    void d.dismiss()
+  }
+  page.on('dialog', onDialog)
+  const binnedMenu = `document.querySelector('button[aria-label="commands for trash-smoke"]')`
+  const trashLink = `document.querySelector('button[aria-label^="trash, "]')`
+  await tap(binnedMenu)
+  await until(`!!document.querySelector('[role="menu"]')`)
+  await read(`[...document.querySelectorAll('[role="menuitem"]')].find((i) => i.textContent.trim() === 'Delete').click()`)
+  await until(`!${binnedMenu} && !!${trashLink}`, 5000)
+  const binnedNow = await read(`JSON.stringify([!!${binnedMenu}, ${trashLink}?.getAttribute('aria-label'), ${trashLink} && ${SEEN}(${trashLink})])`)
+  check(
+    dialogs.length === 0 && binnedNow === JSON.stringify([false, 'trash, 1 project', 'Trash1']),
+    `browser: Delete in a card's menu takes the card off the dashboard without a confirm, and a Trash link says 1 (${binnedNow}${dialogs.length ? `, asked "${dialogs[0]}"` : ''})`,
+  )
+  await read(`${trashLink}.click()`)
+  const putBackButton = `document.querySelector('button[aria-label="put back trash-smoke"]')`
+  await until(`!!${putBackButton}`)
+  const trashRow = await read(`${putBackButton}.closest('li').querySelector('.text-xs').textContent`)
+  await read(`${putBackButton}.click()`)
+  await until(`document.querySelector('[role="status"]').textContent !== ''`, 5000)
+  const putBackSaid = await read(`document.querySelector('[role="status"]').textContent`)
+  await read(`[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === '‹ Projects').click()`)
+  await until(`!!${binnedMenu}`)
+  const cardBack = await read(`JSON.stringify([!!${binnedMenu}, !!${trashLink}])`)
+  check(
+    trashRow === 'Deleted just now · 30 days left' && putBackSaid === '“trash-smoke” is back on the dashboard.' && cardBack === '[true,false]',
+    `browser: Put back returns the card and the Trash link is gone (${JSON.stringify(trashRow)}, ${JSON.stringify(putBackSaid)}, ${cardBack})`,
+  )
+  page.off('dialog', onDialog)
+
+  // Folders (folders.ts, FolderTile.tsx): trash-smoke filed by Move to folder › New folder, its card
+  // replaced by a tile that opens on it; a project created there is made in it; a search finds a project
+  // in a folder as a card saying so; Remove from folder on each card brings them back and the emptied
+  // folder goes. Then the two projects are deleted from their cards, and for good from the trash.
+  const button = (text: string) => `[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(text)})`
+  const pick = async (menu: string, item: string) => {
+    await tap(menu)
+    await until(`!!document.querySelector('[role="menu"]')`)
+    await read(`[...document.querySelectorAll('[role="menuitem"]')].find((i) => i.textContent.trim() === ${JSON.stringify(item)}).click()`)
+  }
+  const tile = `document.querySelector('button[aria-label="open folder Smoke folder"]')`
+  const folderHeading = `document.querySelector('h2').textContent`
+  await pick(binnedMenu, 'Move to folder…')
+  await page.locator('dialog[open] input[aria-label="folder name"]').fill('Smoke folder')
+  // The dialog's Create: the page has one too, the field's, which opens the start page.
+  await page.locator('dialog[open]').getByRole('button', { name: 'Create', exact: true }).click()
+  await until(`!document.querySelector('dialog[open]') && !!${tile}`, 5000)
+  const filedAway = await read(`JSON.stringify([!!${binnedMenu}, ${tile}?.closest('li').querySelector('p').textContent, ${tile}?.closest('li').querySelectorAll('img').length])`)
+  await read(`${tile}.click()`)
+  await until(`${folderHeading} === 'Smoke folder' && !!${binnedMenu}`)
+  const inFolder = await read(`JSON.stringify([${folderHeading}, document.querySelectorAll('li button[aria-label^="open "]').length, !!${button('‹ All projects')}])`)
+  check(
+    filedAway.startsWith('[false,"1 project · Edited') && inFolder === '["Smoke folder",1,true]',
+    `browser: Move to folder › New folder replaces the card with a tile of that name, and the tile opens on the card (${filedAway}, ${inFolder})`,
+  )
+
+  // Created from the folder: the field's name, the start page, a prompt, and back from the workspace.
+  const born = `document.querySelector('button[aria-label="commands for folder-born"]')`
+  await type('folder-born')
+  await read(`${field}.form.querySelector('button').click()`)
+  await page.locator('textarea[aria-label="what to build"]').fill('a smoke app')
+  await read(`document.querySelector('button[aria-label="start building"]').click()`)
+  await until(`!!${button('‹ Projects')} && !document.querySelector('textarea[aria-label="what to build"]')`, 30_000)
+  await read(`${button('‹ Projects')}.click()`)
+  await until(`!!${born}`, 10_000)
+  const bornIn = await read(`JSON.stringify([${folderHeading}, [...document.querySelectorAll('li button[aria-label^="open "]')].map((b) => b.textContent).sort()])`)
+  check(bornIn === '["Smoke folder",["folder-born","trash-smoke"]]', `browser: a project created while a folder is open is a card in that folder (${bornIn})`)
+
+  await type('trash-smoke')
+  await until(`document.querySelectorAll('li').length === 1`)
+  const found = await read(`JSON.stringify([...document.querySelectorAll('li')].map((li) => [li.querySelector('button').textContent, li.querySelector('p').textContent]))`)
+  check(found === '[["trash-smoke","in Smoke folder"]]', `browser: a search finds a project that is in a folder, as a card naming its folder (${found})`)
+  await type('')
+  await until(`!!${born}`)
+
+  await pick(born, 'Remove from folder')
+  await until(`document.querySelectorAll('li').length === 1`, 5000)
+  await pick(binnedMenu, 'Remove from folder')
+  await until(`${folderHeading} === 'Projects'`, 5000)
+  const ungrouped = await read(`JSON.stringify([!!${tile}, !!${born}, !!${binnedMenu}])`)
+  check(ungrouped === '[false,true,true]', `browser: Remove from folder puts the card back and the emptied folder's tile is gone (${ungrouped})`)
+
+  await pick(born, 'Delete')
+  await until(`!${born}`, 5000)
+  await pick(binnedMenu, 'Delete')
+  await until(`!${binnedMenu}`, 5000)
+  await read(`fetch('/api/trash').then((r) => r.json()).then((ts) => Promise.all(ts.map((t) => fetch('/api/trash/' + t.id, { method: 'DELETE' }))))`)
+
+  // Dragging, with the mouse (drag.ts), at 1280x900, where the four cards and then a tile fit one screen:
+  // drag-me-3 onto drag-me-2 makes "drag-me", its name open to be typed over (Escape keeps it); drag-me-1
+  // onto its tile joins it; in the open folder, each dragged onto the place that appears at the bottom
+  // comes out, and the folder goes with the last. Each target is read while the card is over it.
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await until('innerWidth === 1280')
+  const thumbOf = (slug: string) => `document.querySelector('button[aria-label="open ${slug}"]').closest('li').firstElementChild`
+  const dragTile = `document.querySelector('button[aria-label="open folder drag-me"]')`
+  const centre = async (el: string) =>
+    JSON.parse((await read(`JSON.stringify(((r) => [r.left + r.width / 2, r.top + r.height / 2])(${el}.getBoundingClientRect()))`)) || '[0,0]') as [number, number]
+  /** Presses on `from`, moves past the 3 px, then onto `to` (read once the card is lifted), and answers `seen` there scrolledBefore letting go. */
+  const dragOnto = async (from: string, to: string, seen: string) => {
+    const [x0, y0] = await centre(from)
+    await page.mouse.move(x0, y0)
+    await page.mouse.down()
+    await page.mouse.move(x0 + 6, y0 + 6, { steps: 3 })
+    const [x1, y1] = await centre(to)
+    await page.mouse.move(x1, y1, { steps: 8 })
+    await frames()
+    const there = await read(seen)
+    await page.mouse.up()
+    return there
+  }
+  const markedNow = (el: string) => `${el}.className.includes('border-blue-500')`
+  const overCard = await dragOnto(thumbOf('drag-me-3'), thumbOf('drag-me-2'), `JSON.stringify([${markedNow(thumbOf('drag-me-2'))}, !!document.querySelector('.fixed.z-50')])`)
+  await until(`!!document.querySelector('dialog[open] input[aria-label="folder name"]')`, 5000)
+  const offered = await read(`((i) => JSON.stringify([i.value, i.selectionStart === 0 && i.selectionEnd === i.value.length]))(document.querySelector('dialog[open] input'))`)
+  await page.keyboard.press('Escape')
+  await until(`!document.querySelector('dialog[open]') && !!${dragTile}`, 5000)
+  const madeTile = await read(`${dragTile}.closest('li').querySelector('p').textContent.split(' · ')[0]`)
+  check(
+    overCard === '[true,true]' && offered === '["drag-me",true]' && madeTile === '2 projects',
+    `browser: a card dragged onto another makes a folder holding both, named for what their names share (${overCard}, ${offered}, ${madeTile})`,
+  )
+
+  const overTile = await dragOnto(thumbOf('drag-me-1'), `${dragTile}.closest('li').firstElementChild`, markedNow(`${dragTile}.closest('li').firstElementChild`))
+  await until(`${dragTile}?.closest('li').querySelector('p').textContent.startsWith('3 projects')`, 5000)
+  const joined = await read(`JSON.stringify([${dragTile}.closest('li').querySelector('p').textContent.split(' · ')[0], !!document.querySelector('button[aria-label="open drag-me-1"]')])`)
+  check(overTile === 'true' && joined === '["3 projects",false]', `browser: a card dragged onto a folder's tile joins it (${overTile}, ${joined})`)
+
+  await read(`${dragTile}.click()`)
+  await until(`document.querySelector('h2').textContent === 'drag-me'`)
+  const outZone = `document.querySelector('[data-drop="out"]')`
+  const outs: string[] = []
+  for (const slug of ['drag-me-1', 'drag-me-2', 'drag-me-3']) {
+    outs.push(await dragOnto(thumbOf(slug), outZone, markedNow(outZone)))
+    await until(`!document.querySelector('button[aria-label="open ${slug}"]') || document.querySelector('h2').textContent === 'Projects'`, 5000)
+  }
+  await until(`document.querySelector('h2').textContent === 'Projects'`, 5000)
+  const allOut = await read(
+    `JSON.stringify([!!${dragTile}, ['drag-me-1', 'drag-me-2', 'drag-me-3'].every((s) => !!document.querySelector('button[aria-label="open ' + s + '"]')), !!${outZone}])`,
+  )
+  check(
+    outs.join() === 'true,true,true' && allOut === '[false,true,false]',
+    `browser: dragged out of an open folder, the card is back on the dashboard, and a folder left empty is gone (${outs.join()}, ${allOut})`,
+  )
+
+  // A press with no move is still a click: it opens the project, as before there was a drag.
+  const [px, py] = await centre(thumbOf('drag-me-1'))
+  await page.mouse.click(px, py)
+  await until(`!!${button('‹ Projects')} && !${field}`, 5000)
+  const pressOpened = await read(`String(!!${button('‹ Projects')} && !${field})`)
+  await read(`${button('‹ Projects')}.click()`)
+  await until(`!!${field}`)
+  check(pressOpened === 'true', `browser: a press released without moving still opens the project (${pressOpened})`)
+
+  // A finger scrolls: a touch swipe over a card, at the smoke's own 800x600. Touch events of CDP's own, with
+  // touch turned on for the swipe only: Chrome's synthesized scroll gesture scrolls nothing in the headless
+  // shell, which would leave the check proving nothing.
+  await page.setViewportSize({ width: 800, height: 600 })
+  await until('innerWidth === 800')
+  const scroller = `${field}.closest('.overflow-y-auto')`
+  await read(`window.__touched = 0; ${thumbOf('drag-me-1')}.closest('li').addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') window.__touched++ }); ${scroller}.scrollTop = 0`)
+  await read(`${thumbOf('drag-me-1')}.scrollIntoView({ block: 'end' })`)
+  const scrolledBefore = Number(await read(`${scroller}.scrollTop`))
+  const [tx, ty] = await centre(thumbOf('drag-me-1'))
+  const touch = await page.context().newCDPSession(page)
+  await touch.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
+  const [fx, fy] = [Math.round(tx), Math.round(ty)]
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: fx, y: fy }] })
+  for (let i = 1; i <= 10; i++) await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: fx, y: fy - i * 15 }] })
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  await touch.send('Emulation.setTouchEmulationEnabled', { enabled: false })
+  await frames()
+  const swiped = await read(
+    `JSON.stringify([${scroller}.scrollTop > ${scrolledBefore}, window.__touched > 0, !!document.querySelector('.fixed.z-50'), !!document.querySelector('button[aria-label^="open folder"]'), !!document.querySelector('li.opacity-40')])`,
+  )
+  await touch.detach()
+  check(swiped === '[true,true,false,false,false]', `browser: a touch swipe over the cards scrolls the page and moves no card (${swiped}, from ${scrolledBefore})`)
+  await read(`${scroller}.scrollTop = 0`)
+  await read(`Promise.all(['drag-me-1', 'drag-me-2', 'drag-me-3'].map((s) => fetch('/api/projects/' + s, { method: 'DELETE' })))`)
 
   // The start page's More, over the draft a new project is made with: opened from the page,
   // Propose design switched on in its Harness, closed, and read back from the line under the
@@ -268,6 +515,13 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
     `browser: onto that step's reasoning, and only that step's (${JSON.stringify(region.slice(0, 60))})`,
   )
 
+  // The same figure in the bar, after the project's spend: "$0.17 · $12.34 left". 800 px wide, so md.
+  await until(`!!${barCredit}`)
+  const barred = await read(
+    `JSON.stringify([${barCredit}?.previousElementSibling.textContent.startsWith('$'), ${barCredit}?.textContent, getComputedStyle(${barCredit}).display !== 'none'])`,
+  )
+  check(barred === '[true,"· $12.34 left",true]', `browser: the workspace bar says $12.34 left after the project's spend (${barred})`)
+
   // The code tab is a lazily imported chunk. If it never arrives the pane is blank and
   // every other check in this suite stays green — the exact shape of the white-page bugs
   // this file exists for. So click all the way through to a file and read the text back.
@@ -284,6 +538,44 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
   // can reach it. A regression to the read-only editor leaves every one of them green.
   const editable = await read(`document.querySelector('.cm-content')?.getAttribute('contenteditable') ?? 'absent'`)
   check(editable === 'true', `browser: the editor is editable (contenteditable=${editable})`)
+
+  // The code pane's Changes view, on the project's newest version: check-preview's last commit, an
+  // edit that made src/theirs/Theirs.tsx, one line. One file, so its section starts open. Then back
+  // on Files, where nothing moved; then "open in Files", which takes Files to that file. Files stays
+  // in the page under Changes, hidden, so what is read of the list is what is visible.
+  const sections = `[...document.querySelectorAll('#ab-preview section[data-path]')]`
+  const activeTab = `(document.querySelector('#ab-preview button[aria-current="true"][title]')?.title ?? '')`
+  const editorText = `(document.querySelector('.cm-content')?.textContent ?? '')`
+  await read(byLabel('Changes'))
+  await until(`${sections}.length > 0`, 10_000)
+  const changes = JSON.parse(
+    (await read(`JSON.stringify({
+      header: [...document.querySelectorAll('#ab-preview header p')].map((p) => p.textContent),
+      sections: ${sections}.map((s) => s.dataset.path),
+      listed: [...document.querySelectorAll('#ab-preview button')].filter((b) => b.offsetParent && b.textContent.startsWith('Theirs.tsx')).map((b) => b.textContent),
+      open: ${sections}[0].querySelector('button[aria-expanded]').getAttribute('aria-expanded'),
+      lines: [...${sections}[0].querySelector('[role=region]').children].map((r) => r.textContent),
+    })`)) || '{}',
+  ) as { header?: string[]; sections?: string[]; listed?: string[]; open?: string; lines?: string[] }
+  check(
+    changes.header?.[0] === 'edit: outside the chat (during turn 2)' && /^\w+ · (just now|\d+[mhd] ago) · 1 file\+1$/.test(changes.header[1] ?? '') &&
+      JSON.stringify([changes.sections, changes.listed, changes.open, changes.lines]) ===
+        JSON.stringify([['src/theirs/Theirs.tsx'], ['Theirs.tsxnew+1'], 'true', ['1+export const theirs = 1']]),
+    `browser: Changes lists the newest version's files, one section each, and a one-file version's section is already open on its added lines (${JSON.stringify(changes)})`,
+  )
+  await read(byLabel('Files'))
+  await until(`${editorText}.includes('export default')`)
+  const filesKept = await read(`JSON.stringify([${activeTab}, ${editorText}.includes('export default')])`)
+  check(filesKept === '["src/Home.tsx",true]', `browser: back on Files, the file that was open is still open in the editor (${filesKept})`)
+  await read(byLabel('Changes'))
+  await until(`!!${labelled('open in Files')}`, 10_000)
+  await read(byLabel('open in Files'))
+  await until(`${activeTab} === 'src/theirs/Theirs.tsx' && ${editorText}.includes('theirs')`, 10_000)
+  const inFiles = await read(`JSON.stringify([${labelled('Files')}.getAttribute('aria-pressed'), ${activeTab}, ${editorText}])`)
+  check(
+    inFiles === '["true","src/theirs/Theirs.tsx","export const theirs = 1"]',
+    `browser: a section's 'open in Files' switches to Files with that file open in the editor (${inFiles})`,
+  )
 
   // After the code tab, so the turns it plays cannot disturb the checks above; the watched
   // turn after them starts from a reload. The reloaded turn renders the collapsed line only:
@@ -327,7 +619,20 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
     await read(`${composer}.form.requestSubmit()`)
     await until(`typeof window.__say === 'function'`)
   }
+  // Changes on screen as the turn starts: the stub runs no turn on the server, which answers that none
+  // runs, as it does for real until it has claimed the project (Changes.tsx). Back to Files after.
+  await read(byLabel('Changes'))
+  await until(`${sections}.length > 0`, 10_000)
   await compose('a paint app')
+  await until(`document.querySelector('#ab-preview header p')?.textContent === 'A turn is in progress'`)
+  const started = await read(
+    `JSON.stringify([...[...document.querySelectorAll('#ab-preview header p')].map((p) => p.textContent), document.querySelector('#ab-preview header + p')?.textContent, ${sections}.length])`,
+  )
+  check(
+    started === '["A turn is in progress","written so far · 0 files","Nothing written yet.",0]',
+    `browser: as a turn starts, before it has written anything, Changes says it is in progress with nothing written yet (${started})`,
+  )
+  await read(byLabel('Files'))
   // No `?.` on __say: if the turn never reached the stub, the TypeError fails the smoke.
   const say = (...events: object[]) => read(events.map((e) => `window.__say(${JSON.stringify(e)})`).join('; '))
   const liveBtn = `[...document.querySelectorAll('[data-thinking] > button')].at(-1)`
@@ -589,6 +894,8 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
   await until('innerWidth === 390')
   await frames()
   artefacts.overflow = await read(`String(document.documentElement.scrollWidth - document.documentElement.clientWidth)`)
+  // The bar is full on a phone: the spend only, the credit is the projects screen's there.
+  const phoneBar = await read(`JSON.stringify([!!${barCredit}, ${barCredit} && getComputedStyle(${barCredit}).display])`)
   await cdp.send('Emulation.clearDeviceMetricsOverride')
   await page.setViewportSize({ width: 800, height: 600 })
   await until('innerWidth === 800')
@@ -596,6 +903,35 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
     artefacts.headings === 'Plan · 1 of 2 done | Design brief | Spec' && artefacts.persona === 'Busy parent' &&
       artefacts.step === 'in progress: 2. History grid' && artefacts.overflow === '0',
     `browser: the Artefacts chip opens the plan, the design brief, then the spec, the step in progress marked (${JSON.stringify(artefacts)})`,
+  )
+  check(
+    phoneBar === '[true,"none"]' && artefacts.overflow === '0',
+    `browser: at 390 px the bar shows no credit, and the page does not scroll sideways (${phoneBar}, ${artefacts.overflow} px over)`,
+  )
+  await read(byLabel('History'))
+  await until(`!!${labelled('Restore')}`)
+
+  // A row's Changes: the code pane, on Changes, on that version, said not to be the newest; then
+  // "newest" brings the newest back. The second row is check-preview's "turn 2: y", which wrote
+  // src/Own.tsx; the first, the newest, made src/theirs/Theirs.tsx. Then back to History.
+  const rows = `[...document.querySelectorAll('#ab-preview ul[aria-label=versions] > li')]`
+  const shownVersion = `JSON.stringify([
+    [...document.querySelectorAll('#ab-preview header p')].map((p) => p.textContent.replace(/^[0-9a-f]+ · [^·]+ · /, '')),
+    ${sections}.map((s) => s.dataset.path),
+    !!${labelled('newest')},
+  ])`
+  const [newest, older] = JSON.parse((await read(`JSON.stringify(${rows}.slice(0, 2).map((r) => r.querySelector('p').textContent))`)) || '[]') as string[]
+  await read(`[...${rows}[1].querySelectorAll('button')].find((b) => b.textContent.trim() === 'Changes').click()`)
+  await until(`document.querySelector('#ab-preview header p')?.textContent === ${JSON.stringify(older)}`, 10_000)
+  const picked = await read(shownVersion)
+  await read(byLabel('newest'))
+  await until(`document.querySelector('#ab-preview header p')?.textContent === ${JSON.stringify(newest)}`, 10_000)
+  const back = await read(shownVersion)
+  check(
+    older === 'turn 2: y' &&
+      picked === JSON.stringify([['turn 2: y', '1 file+1· not the newest'], ['src/Own.tsx'], true]) &&
+      back === JSON.stringify([[newest, '1 file+1'], ['src/theirs/Theirs.tsx'], false]),
+    `browser: a History row's Changes opens the Code pane on that version, named in its header, and 'newest' brings the newest back (${picked} -> ${back})`,
   )
   await read(byLabel('History'))
   await until(`!!${labelled('Restore')}`)
@@ -833,5 +1169,202 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
   check(watched === '["true","true"]', `browser: a first build only watched slides in as Home.tsx lands, the turn still running (${watched})`)
   await read('window.__finish()')
   await until(`!${running}`, 5000)
+
+  // ── a build its money stopped mid-plan (#112) ───────────────────────────
+  // The turn ends on the builder's own words and the note that says where the plan got to, as
+  // chat() ends one (closer): Go on under the note, the same line above the preview, and both go
+  // once Go on has started the next turn.
+  const stopNote = '⚠ Step 1 of 5 built, 4 left, step 2 in progress. The builder spent $0.62 of the $0.50 one message may spend.'
+  const goOn = `[...document.querySelectorAll('#ab-chat button')].find((b) => b.textContent === 'Go on')`
+  const stopLine = `[...document.querySelectorAll('#ab-preview p')].find((p) => p.textContent === ${JSON.stringify(stopNote)})`
+  await open(STUB)
+  await send('Build it')
+  await say({ type: 'text', text: 'The stage is built. Faces, outfits, the card and saving are left.' }, { type: 'note', text: stopNote, after: true })
+  await end()
+  await until(`!!${goOn} && !!${stopLine}`, 5000)
+  const stoppedAt = await read(`JSON.stringify([${goOn}?.previousElementSibling?.textContent, !!${stopLine}, ${framed}])`)
+  const lastTurns = stoppedAt === JSON.stringify([stopNote, true, true]) ? '' : await read(`JSON.stringify([${running}, [...document.querySelectorAll('#ab-chat .space-y-5 > *')].slice(-3).map((e) => e.textContent.slice(0, 60))])`)
+  check(
+    stoppedAt === JSON.stringify([stopNote, true, true]),
+    `browser: a turn its budget ended mid-plan shows 'Step 1 of 5 built' with Go on under it, and the same line above the preview (${stoppedAt}${lastTurns && `; ${lastTurns}`})`,
+  )
+  // On a phone: the note wraps whole, Go on is on the screen, nothing scrolls sideways.
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+  await until('innerWidth === 390')
+  await frames()
+  const phoneStop = await read(
+    `JSON.stringify([((r) => r.left >= 0 && r.right <= innerWidth && r.height >= 44)(${goOn}.getBoundingClientRect()), ((p) => p.scrollWidth <= p.clientWidth)(${goOn}.previousElementSibling), document.documentElement.scrollWidth - document.documentElement.clientWidth])`,
+  )
+  await cdp.send('Emulation.clearDeviceMetricsOverride')
+  await page.setViewportSize({ width: 800, height: 600 })
+  await until('innerWidth === 800')
+  check(phoneStop === '[true,true,0]', `browser: at 390 px the line and its button fit without sideways scroll (${phoneStop})`)
+  await read(`window.__say = undefined; ${goOn}.click()`)
+  await until(`typeof window.__say === 'function'`)
+  const wentOn = await read(`JSON.stringify([window.__sent?.message, !!${goOn}, !!${stopLine}])`)
+  await end()
+  check(
+    wentOn === JSON.stringify([GO_ON, false, false]),
+    `browser: Go on sends the message that continues the build, and the next turn takes the button and the preview's line away (${wentOn})`,
+  )
+
+  // ── a build's own ceiling (#112, contract 2) ────────────────────────────
+  // The plan's card as the server words it (planCard), one approval per ceiling; the answer goes with
+  // its card's id; and once the server has kept the ceiling, Artefacts shows it beside the plan's
+  // count, following the `spent` events' build figure as the turn books it.
+  const plan3 = { steps: ['Stage', 'Face', 'Outfits'].map((title) => ({ title, contract: `builds the ${title.toLowerCase()}`, status: 'pending' })) }
+  const planAsked = { question: 'Build the plan as it stands?', header: 'Plan', options: [{ label: 'Build it (recommended)' }, { label: 'Change the plan' }], multiSelect: false }
+  const ceilings = `[...document.querySelectorAll('#ab-chat form fieldset label')]`
+  await send('a character creator')
+  await say({ type: 'ask', id: 'plan-card', questions: planCard([planAsked], 'plan', null), plan: plan3 })
+  await end()
+  await until(`${ceilings}.length === 5`, 5000)
+  const ceilingsOffered = await read(`JSON.stringify(${ceilings}.map((l) => l.querySelector('span span').textContent))`)
+  check(
+    ceilingsOffered === JSON.stringify(['Build it, up to $5', 'Build it, up to $10 (recommended)', 'Build it, up to $20', 'Build it, up to $50', 'Change the plan']),
+    `browser: the plan card lists Build it up to $5, $10, $20, $50 and Change the plan (${ceilingsOffered})`,
+  )
+  await read(`window.__say = undefined; ${ceilings}[1].querySelector('input').click()`)
+  await read(`${ceilings}[1].closest('form').querySelector('button[type="submit"]').click()`)
+  await until(`typeof window.__say === 'function'`)
+  const answeredWith = await read('JSON.stringify(window.__sent)')
+  // What the server keeps on that answer, before its first request (server/build.ts).
+  await Bun.write(join(dir, '.apps-builder/plan.json'), JSON.stringify(plan3))
+  await Bun.write(join(dir, '.apps-builder/build.json'), JSON.stringify({ ceiling: 10, spent: 0, titles: plan3.steps.map((s) => s.title) }))
+  const planHead = `[...document.querySelectorAll('#ab-preview h2')].find((h) => h.textContent.startsWith('Plan'))?.textContent`
+  await read(`${chip('Artefacts')}.click()`)
+  await until(`(${planHead} ?? '').includes('of $10')`, 5000)
+  const chosen = await read(planHead)
+  await say({ type: 'spent', usd: 1.5, build: 1.25 })
+  await until(`(${planHead} ?? '').includes('$1.25 of $10')`, 3000)
+  const followed = await read(planHead)
+  await end()
+  check(
+    answeredWith === JSON.stringify({ message: 'Build the plan as it stands? → Build it, up to $10 (recommended)', ask: 'plan-card' }) &&
+      chosen === 'Plan · 0 of 3 done · $0.00 of $10' && followed === 'Plan · 0 of 3 done · $1.25 of $10',
+    `browser: Artefacts shows $0.00 of $10 after the choice, and the figure follows the spend counter (${answeredWith}, ${chosen} -> ${followed})`,
+  )
+  await read(`${chip('Preview')}.click()`)
+  await rm(join(dir, '.apps-builder/plan.json'), { force: true })
+  await rm(join(dir, '.apps-builder/build.json'), { force: true })
+
+  // With a likely cost (contract 3), the ceiling above it comes first, recommended, saying the cost.
+  await send('a character creator, priced')
+  await say({ type: 'ask', id: 'priced-card', questions: planCard([planAsked], 'plan', null, { usd: 7, from: 34, steps: 5, model: 'anthropic/claude-opus-5.5', effort: 'medium' }), plan: plan3 })
+  await end()
+  await until(`${ceilings}.length === 5`, 5000)
+  const priced = await read(`JSON.stringify([${ceilings}[0].querySelector('span span').textContent, ${ceilings}[0].querySelector('span span.text-sm')?.textContent])`)
+  check(
+    priced === JSON.stringify(['Build it, up to $10 (recommended)', 'Likely cost: about $7 (5 steps, claude-opus-5.5 building at medium; from 34 steps built here).']),
+    `browser: the card shows Likely cost, with the recommended ceiling first (${priced})`,
+  )
+
+  // ── the credit left on OpenRouter, less than a message may spend (#109) ─
+  // $1.37 left, and the project at the house's $2 a message: a line above the composer names both,
+  // links to OpenRouter's credits page, and stops nothing.
+  credit = { left: 1.37, of: 'account', at: new Date().toISOString() }
+  const lowCredit = `[...document.querySelectorAll('form p')].find((p) => p.textContent.includes('left on OpenRouter'))`
+  await open(STUB)
+  await until(`!!${lowCredit}`, 5000)
+  const warned = await read(
+    `JSON.stringify([${lowCredit}?.textContent, ${lowCredit}?.querySelector('a')?.href, ${lowCredit}?.querySelector('a')?.target, ${lowCredit}?.nextElementSibling.contains(${message})])`,
+  )
+  await send('sent past the warning')
+  const sentPast = await read(`typeof window.__say === 'function'`)
+  await end()
+  check(
+    warned ===
+      JSON.stringify([
+        '$1.37 left on OpenRouter, less than the $2 one message may spend here. The builder may stop mid-turn when it runs out. Add credit',
+        'https://openrouter.ai/settings/credits',
+        '_blank',
+        true,
+      ]) && sentPast === 'true',
+    `browser: with $1.37 left and $2 a message, a line above the composer names both, and a message still sends (${warned}, sent ${sentPast})`,
+  )
+
+  // It follows the spend per message without a reload: $1 a message is less than $1.37, and $2 is not.
+  await read(byLabel('More'))
+  await read(`${labelled('Harness')}.click()`)
+  /** A Spend per message button, by the figure it starts with: the default's says "$2 (default)". */
+  const spend = (d: string) =>
+    `[...document.querySelectorAll('[role="group"][aria-label="spend per message"] button')].find((b) => b.textContent.startsWith(${JSON.stringify(d)}))`
+  await until(`!!${spend('$1')}`)
+  await read(`${spend('$1')}.click()`)
+  await until(`!${lowCredit}`, 5000)
+  const atOne = await read(`!${lowCredit}`)
+  await read(`${spend('$2')}.click()`)
+  await until(`!!${lowCredit}`, 5000)
+  const atTwo = await read(`!!${lowCredit}`)
+  check(atOne === 'true' && atTwo === 'true', `browser: set to $1 a message in More › Harness, the line goes; set back to $2, it comes back (gone ${atOne}, back ${atTwo})`)
+
+  // Build at the planned effort (#112, contract 4), in the same pane: off at first; switched on, it is
+  // saved in project.json and still on after a reload. Then off again, for what follows.
+  const plannedSwitch = `[...document.querySelectorAll('label')].find((l) => l.textContent.includes('Build at the planned effort'))?.querySelector('input[role="switch"]')`
+  const patched = () => page.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().endsWith(`/api/projects/${slug}`))
+  const plannedAtFirst = await read(`JSON.stringify([!!${plannedSwitch}, ${plannedSwitch}?.checked])`)
+  let saving = patched()
+  await read(`${plannedSwitch}.click()`)
+  await saving
+  const plannedStored = JSON.parse(await Bun.file(join(dir, '.apps-builder/project.json')).text()).plannedEffort
+  await open(STUB)
+  await read(byLabel('More'))
+  await read(`${labelled('Harness')}.click()`)
+  await until(`!!${plannedSwitch}`)
+  const plannedAfter = await read(`${plannedSwitch}.checked`)
+  saving = patched()
+  await read(`${plannedSwitch}.click()`)
+  await saving
+  check(
+    plannedAtFirst === '[true,false]' && plannedStored === true && plannedAfter === 'true',
+    `browser: More › Harness shows Build at the planned effort, off; turned on, it stays on after a reload (${plannedAtFirst}, stored ${plannedStored}, after ${plannedAfter})`,
+  )
+
+  // On a phone: the line wraps, nothing in it is cut off, and the composer still fits.
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+  await until('innerWidth === 390')
+  await frames()
+  const phoneLine = await read(
+    `JSON.stringify([${lowCredit}.scrollWidth <= ${lowCredit}.clientWidth, ${lowCredit}.getBoundingClientRect().width <= innerWidth, ${message}.form.scrollWidth <= ${message}.form.clientWidth, document.documentElement.scrollWidth - document.documentElement.clientWidth])`,
+  )
+  await cdp.send('Emulation.clearDeviceMetricsOverride')
+  await page.setViewportSize({ width: 800, height: 600 })
+  await until('innerWidth === 800')
+  check(phoneLine === '[true,true,true,0]', `browser: at 390 px the line reads whole, and the composer still fits without sideways scroll (${phoneLine})`)
+
+  // The start page's first message starts a build too: the same line, against the draft's $2.
+  await read(`${labelled('‹ Projects')}.click()`)
+  await until(`!!${field}`)
+  await read(`${field}.form.querySelector('button').click()`)
+  await until(`!!document.querySelector('textarea[aria-label="what to build"]')`)
+  await until(`!!${lowCredit}`, 5000)
+  const startWarned = await read(`JSON.stringify([${lowCredit}?.textContent.startsWith('$1.37 left on OpenRouter, less than the $2 one message'), ${lowCredit}?.nextElementSibling.contains(document.querySelector('textarea[aria-label="what to build"]'))])`)
+  check(startWarned === '[true,true]', `browser: the start page shows the line against its draft's $2 (${startWarned})`)
+  await read(`${labelled('‹ Projects')}.click()`)
+  await until(`!!${field}`)
+
+  // ── the credit left on OpenRouter, unknown (#109) ───────────────────────
+  // No key, or OpenRouter did not answer: neither the projects header nor the bar shows a figure,
+  // and nothing else changes. Each read is waited for, so a figure that is absent is absent for it.
+  credit = { left: null }
+  const creditRead = () => page.waitForResponse((r) => r.url().endsWith('/api/credit'))
+  let credited = creditRead()
+  await page.reload()
+  await credited
+  await until(`!!document.querySelector('li button[aria-label="open ${slug}"]')`, 10_000)
+  await frames()
+  const unknownHeader = await read(`JSON.stringify([!!document.querySelector('header button[title^="version"]'), !!${headerCredit}])`)
+  credited = creditRead()
+  await read(`document.querySelector('li button[aria-label="open ${slug}"]').click()`)
+  await credited
+  await until(`!!${message}`, 10_000)
+  await frames()
+  const unknownBar = await read(`JSON.stringify([!!document.querySelector('header span[title$="turns"]'), !!${barCredit}])`)
+  check(
+    unknownHeader === '[true,false]' && unknownBar === '[true,false]' && errors.length === 0,
+    `browser: with the credit unknown, neither place shows it, and no console error (header ${unknownHeader}, bar ${unknownBar}${errors.length ? `, ${errors[0]}` : ''})`,
+  )
+  const unknownLine = await read(`JSON.stringify([!!${message}, !!${lowCredit}])`)
+  check(unknownLine === '[true,false]', `browser: with the credit unknown, no line above the composer (${unknownLine})`)
   await api(`/api/projects/${slug}`, { method: 'DELETE' })
 }

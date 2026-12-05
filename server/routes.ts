@@ -5,9 +5,9 @@ import { serveStatic } from 'hono/bun'
 import { setCookie } from 'hono/cookie'
 import type { ModelMessage } from 'ai'
 import { abortTurn, artefacts, chat, claimed, history, running } from './agent'
-import { DEFAULT_LOOK_MODEL, DEFAULT_MODEL, configured, nameFor } from './model'
+import { DEFAULT_LOOK_MODEL, DEFAULT_MODEL, configured, credit, nameFor } from './model'
 import { SERVICES, type Service } from './pod'
-import { COMMIT, type RestoreMode, checkpoint, isBuilt, listSnapshots, restoreSnapshot } from './git'
+import { COMMIT, type RestoreMode, archive, checkpoint, isBuilt, listSnapshots, restoreSnapshot, versionChanges } from './git'
 import {
   type Project,
   addService,
@@ -52,6 +52,8 @@ import {
   unpick,
 } from './design'
 import { CSP } from './design-check'
+import { listTrash, putBack, removeForGood, trashProject, trashShot } from './trash'
+import { fileProject, newFolder, rejoin, renameFolder, ungroup } from './folders'
 import { GIT_SHA, STARTED_AT, versionInfo } from './version'
 
 
@@ -127,23 +129,31 @@ app.get('/api/projects', async (c) => c.json(await listProjects()))
 // message, so the turn streams to the page that asked for it.
 //
 // `settings` are the start page's More: the project is made with them, so its first turn
-// already runs on the model and the gate chosen there.
+// already runs on the model and the gate chosen there. `folder`: the one open on the projects screen,
+// which the project is made in, unless it is gone meanwhile.
 app.post('/api/projects', async (c) => {
-  const body = await bodyOf<{ name: unknown; prompt: unknown; settings: unknown }>(c)
+  const body = await bodyOf<{ name: unknown; prompt: unknown; settings: unknown; folder: unknown }>(c)
   const { name, prompt } = body ?? {}
   // Checked before anything is made, the naming call included: a setting a PATCH would refuse
   // refuses the create, and leaves no directory behind.
   const change = settingsOf(body?.settings)
   if (typeof name === 'string' && (name.trim() || typeof prompt !== 'string')) {
-    return c.json(await madeWith(await createProject(name), change), 201)
+    return c.json(await filedIn(await madeWith(await createProject(name), change), body?.folder), 201)
   }
   if (typeof prompt !== 'string' || !prompt.trim()) {
     throw new HttpError(400, 'body must be {"name": string} or {"prompt": string}')
   }
   const named = await nameFor(prompt.trim())
   // The naming call was spent on this project, so its tally carries it.
-  return c.json(await madeWith(await createUnique(named.name), change, named.usd), 201)
+  return c.json(await filedIn(await madeWith(await createUnique(named.name), change, named.usd), body?.folder), 201)
 })
+
+/** A project just made, filed in the folder it was made in when that still exists. */
+async function filedIn(p: Project, folder: unknown): Promise<Project> {
+  if (typeof folder !== 'string') return p
+  await rejoin(p.slug, folder)
+  return { ...p, ...(await projectOf(p.slug)) }
+}
 
 /** A settings change from a request, checked; a refusal is the client's 400. */
 function settingsOf(body: unknown): ((current: Settings) => Settings) | null {
@@ -169,6 +179,10 @@ export type ChatGet = House & { running: boolean; messages: ModelMessage[] }
 
 // The chat's GET says it too; this is for the start page, whose More has no project to ask yet.
 app.get('/api/house', (c) => c.json(house()))
+
+// The credit left on OpenRouter, for the projects header, the workspace bar and the composer's
+// warning. Figures only, never the key, and never a 500: unknown is `left: null` (see creditReader).
+app.get('/api/credit', async (c) => c.json(await credit()))
 
 // No picture while a turn runs: the disk holds its unfinished writes (see startPreview).
 app.post('/api/projects/:slug/start', async (c) => c.json(await startPreview(c.req.param('slug'), !running(c.req.param('slug')))))
@@ -213,6 +227,19 @@ app.get('/api/projects/:slug/screenshot', async (c) => {
 app.get('/api/projects/:slug/history', async (c) =>
   c.json(await listSnapshots(c.req.param('slug'))),
 )
+
+// The same timeline, handed out: the project with its whole history, as a .tar.gz (git.ts, archive).
+// A read, so a GET, and outside the turn's claim: it reads HEAD, which a turn moves only once it is done.
+app.get('/api/projects/:slug/archive', async (c) => {
+  const slug = c.req.param('slug')
+  return new Response(await archive(slug), {
+    headers: {
+      'content-type': 'application/gzip',
+      'content-disposition': `attachment; filename="${slug}.tar.gz"`,
+      'cache-control': 'no-store',
+    },
+  })
+})
 
 app.post('/api/projects/:slug/restore', async (c) => {
   const slug = c.req.param('slug')
@@ -273,6 +300,61 @@ app.delete('/api/projects/:slug', async (c) => {
   // previews.ts and agent.ts from importing each other.
   await abortTurn(slug)
   await deleteProject(slug)
+  return c.body(null, 204)
+})
+
+// ── the trash (trash.ts) ──────────────────────────────────────────────────
+// Delete on a card: the project waits 30 days to be put back. DELETE above stays what it was, gone for
+// good: check-preview and the staging test clean up with it, and what they make must not pile up here.
+
+app.post('/api/projects/:slug/trash', async (c) => {
+  const slug = c.req.param('slug')
+  // As DELETE does, and for its reason: a straggling write_file would recreate the directory just moved.
+  await abortTurn(slug)
+  return c.json(await trashProject(slug), 201)
+})
+
+app.get('/api/trash', async (c) => c.json(await listTrash()))
+
+app.get('/api/trash/:id/screenshot', async (c) =>
+  served(trashShot(c.req.param('id')), 'no picture of it', { 'cache-control': 'private, max-age=300' }),
+)
+
+/**
+ * Put back: the project as the listing shows it, under the name it came back as. Not `/restore`, which
+ * is a snapshot's word, and every URL ending in it is answered by the browser smoke's own stub.
+ */
+app.post('/api/trash/:id/put-back', async (c) => c.json(await putBack(c.req.param('id'))))
+
+app.delete('/api/trash/:id', async (c) => {
+  await removeForGood(c.req.param('id'))
+  return c.body(null, 204)
+})
+
+// ── folders (folders.ts) ──────────────────────────────────────────────────
+// Kept beside the projects, never in one: no route here touches a project's files or its history.
+
+/** New folder…: `{ project, name }`, the folder made with that project in it. */
+app.post('/api/folders', async (c) => {
+  const body = await bodyOf<{ project: unknown; name: unknown }>(c)
+  if (typeof body?.project !== 'string') throw new HttpError(400, 'body must be {"project": string, "name": string}')
+  return c.json(await newFolder(body.project, body.name), 201)
+})
+
+/** Move to folder (`{ folder: id }`) or Remove from folder (`{ folder: null }`): the project as listed now. */
+app.put('/api/projects/:slug/folder', async (c) => {
+  const slug = c.req.param('slug')
+  const folder = (await bodyOf<{ folder: unknown }>(c))?.folder
+  if (folder !== null && typeof folder !== 'string') throw new HttpError(400, 'body must be {"folder": string | null}')
+  await fileProject(slug, folder)
+  return c.json(await projectOf(slug))
+})
+
+app.patch('/api/folders/:id', async (c) => c.json(await renameFolder(c.req.param('id'), (await bodyOf<{ name: unknown }>(c))?.name)))
+
+/** Ungroup: its projects back on the dashboard, and the folder gone. No project is touched. */
+app.delete('/api/folders/:id', async (c) => {
+  await ungroup(c.req.param('id'))
   return c.body(null, 204)
 })
 
@@ -444,6 +526,17 @@ app.get('/api/projects/:slug/file', async (c) => {
     content,
     ...(typeof was === 'string' && was !== content && { was }),
   } satisfies FileBody)
+})
+
+/**
+ * What the newest version changed, file by file (git.ts, versionChanges), for the code pane's Changes
+ * view; while a turn runs, what it has written so far. With `?sha=`, what that version changed, as
+ * History's Changes asks: a malformed id is a 400, one this project never had a 404. A read, so it
+ * works on a stopped project and mid-turn alike.
+ */
+app.get('/api/projects/:slug/changes', async (c) => {
+  const slug = c.req.param('slug')
+  return c.json(await versionChanges(await requireProject(slug), running(slug), c.req.query('sha')))
 })
 
 /** What one write_file or edit_file call changed (shared/diff.ts), for its row in the chat. */

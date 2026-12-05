@@ -1,32 +1,77 @@
 import { useId, useState } from 'react'
 import { slugify } from '../shared/slug'
+import { MoveToFolder, RenameFolder } from './FolderDialogs'
+import FolderTile from './FolderTile'
+import type { Item } from './Menu'
+import ProjectCard from './ProjectCard'
+import { sharedName, useCardDrag } from './drag'
+import { TrashIcon } from './icons'
 import ThemeToggle from './ThemeToggle'
-import type { Project } from './api'
-import { ago } from './format'
+import type { Credit, Folder, Project } from './api'
+import { creditTitle, known, money } from './format'
+
+/** A folder as the screen draws it: its projects, newest first, and its last edit, which is theirs. */
+type Group = { folder: Folder; projects: Project[]; updatedAt: string }
+
+/** Recency, not the server's alphabetical order: this screen is "what was I last doing". */
+const newestFirst = (a: { updatedAt?: string }, b: { updatedAt?: string }) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')
 
 export default function Projects({
   projects,
   busy,
   error,
   version,
+  credit,
   onAbout,
   onOpen,
   onNew,
   onDelete,
+  trashed,
+  onTrash,
+  folder,
+  onFolder,
+  onMove,
+  onNewFolder,
+  onRenameFolder,
+  onUngroup,
+  onGroup,
 }: {
   projects: Project[]
   busy: boolean
   error: string | null
   /** null until /api/version answers, and for good if it never does. */
   version: string | null
+  /** The credit left on OpenRouter, shown beside the version while it is known. */
+  credit: Credit | null
   onAbout: () => void
   onOpen: (slug: string) => void
   /** Opens the start page, with the name typed here, or '' to have it named from the prompt. */
   onNew: (name: string) => void
+  /** Moves it to the trash, at once: it can be put back for 30 days. */
   onDelete: (slug: string) => void
+  /** How many projects the trash holds: its link shows only when there is one. */
+  trashed: number
+  onTrash: () => void
+  /** The folder open in place of the dashboard, or null. App keeps it, so a project opened from a folder comes back to it. */
+  folder: string | null
+  onFolder: (id: string | null) => void
+  /** Move to folder (an id) or Remove from folder (null). */
+  onMove: (slug: string, folder: string | null) => void
+  /** New folder…, with this project in it. Rejects with the server's refusal, which the dialog says. */
+  onNewFolder: (slug: string, name: string) => Promise<unknown>
+  onRenameFolder: (id: string, name: string) => Promise<unknown>
+  onUngroup: (id: string) => void
+  /**
+   * Two cards dropped one on the other (drag.ts): a folder named `name` made with `target`, `dragged`
+   * moved into it. The folder, for its name to be typed over at once, or undefined when it failed.
+   */
+  onGroup: (dragged: string, target: string, name: string) => Promise<Folder | undefined>
 }) {
   const [query, setQuery] = useState('')
   const hint = useId()
+  /** The project whose Move to folder… is open, and the folder whose Rename is. */
+  const [moving, setMoving] = useState<Project | null>(null)
+  const [renaming, setRenaming] = useState<Folder | null>(null)
 
   // One field searches and creates, so the text is read one way for both: as the slug the
   // server would make of what Create sends — trimmed, both here and there, since a leading
@@ -45,10 +90,61 @@ export default function Projects({
     : nameless
       ? 'A name needs a letter or a digit (a–z, 0–9).'
       : ''
-  // Recency, not the server's alphabetical order: this screen is "what was I last doing".
-  const shown = projects
-    .filter((p) => p.slug.includes(slug))
-    .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
+
+  // Folders exist through their projects: one with none is gone (folders.ts), so they are read off the listing.
+  const groups = new Map<string, Group>()
+  for (const p of [...projects].sort(newestFirst)) {
+    if (!p.folder) continue
+    const g = groups.get(p.folder.id) ?? { folder: p.folder, projects: [], updatedAt: p.updatedAt ?? '' }
+    g.projects.push(p)
+    groups.set(p.folder.id, g)
+  }
+  // A folder that is gone meanwhile — its last project moved out, here or in another tab — gives back the dashboard.
+  const open = folder ? groups.get(folder) : undefined
+  /*
+    What the grid draws. While the field has text, no folder: every project that matches is a card, wherever
+    it is filed — by its slug, or by its folder's name — and says its folder; the search covers every project,
+    in a folder or not. Otherwise, an open folder's cards, or the dashboard: the projects in no folder and a
+    tile per folder, sorted together by last edit, a folder counting as its newest project.
+  */
+  const lower = name.toLowerCase()
+  const shown: ({ card: Project; named: boolean } | { group: Group })[] = name
+    ? projects
+        .filter((p) => p.slug.includes(slug) || (!!lower && !!p.folder?.name.toLowerCase().includes(lower)))
+        .sort(newestFirst)
+        .map((p) => ({ card: p, named: true }))
+    : open
+      ? open.projects.map((p) => ({ card: p, named: false }))
+      : [
+          ...projects.filter((p) => !p.folder).map((p) => ({ card: p, named: false, updatedAt: p.updatedAt })),
+          ...[...groups.values()].map((g) => ({ group: g, updatedAt: g.updatedAt })),
+        ].sort(newestFirst)
+  const folders = [...groups.values()].map((g) => g.folder).sort((a, b) => a.name.localeCompare(b.name))
+
+  /*
+    Dragging a card, with a mouse (drag.ts): on the dashboard onto another card — a new folder of the two,
+    named for what they share, its name then open to be typed over — or onto a tile, which it joins; in an
+    open folder onto the place that takes it out. Each does what the menu's command does, by its route.
+    Off while the field has text.
+  */
+  const { drag, start } = useCardDrag(!name, async (dragged, target) => {
+    if (target.kind === 'folder') onMove(dragged, target.id)
+    else if (target.kind === 'out') onMove(dragged, null)
+    else {
+      const made = await onGroup(dragged, target.slug, sharedName(target.slug, dragged, folders.map((f) => f.name)))
+      if (made) setRenaming(made)
+    }
+  })
+  /** What a card or a tile may take while a card is dragged: on the dashboard, every other card and every tile. */
+  const dashboard = !name && !open
+
+  /** A card's commands: what a project can do from the screen, Remove from folder only when it is in one. */
+  const cardItems = (p: Project): Item[] => [
+    { label: 'Download', href: `/api/projects/${p.slug}/archive`, download: `${p.slug}.tar.gz` },
+    { label: 'Move to folder…', onSelect: () => setMoving(p) },
+    ...(p.folder ? [{ label: 'Remove from folder', onSelect: () => onMove(p.slug, null) }] : []),
+    { label: 'Delete', danger: true, disabled: busy, onSelect: () => onDelete(p.slug) },
+  ]
 
   return (
     <div className="h-dvh overflow-y-auto bg-paper text-ink">
@@ -66,6 +162,13 @@ export default function Projects({
           >
             {version ?? 'About'}
           </button>
+          {/* The spend counter's format and look. Nothing at all when it is unknown: no key, or
+              OpenRouter did not answer. */}
+          {known(credit) && (
+            <span title={creditTitle(credit)} className="font-mono text-xs opacity-45">
+              {money(credit.left)} left
+            </span>
+          )}
           <div className="flex-1" />
           {/* `self-center` because the row is `items-baseline` — which is what keeps the
               version chip sitting on the wordmark's baseline, and which a group of icons
@@ -75,7 +178,31 @@ export default function Projects({
       </header>
 
       <div className="mx-auto max-w-6xl px-4 md:px-8 py-6 md:py-10">
-        <h2 className="text-2xl md:text-3xl font-semibold tracking-tight">Projects</h2>
+        {/* An open folder takes the grid's place, as the iPhone's does the screen's: its name is the
+            heading, and the way back is above it, where ‹ Projects is on the other screens. */}
+        {open && (
+          <button
+            onClick={() => onFolder(null)}
+            className="-ml-2 mb-1 rounded-lg px-2 py-1 text-sm opacity-70 hover:opacity-100 hover:bg-current/5"
+          >
+            ‹ All projects
+          </button>
+        )}
+        <div className="flex items-center justify-between gap-4">
+          <h2 className="min-w-0 truncate text-2xl md:text-3xl font-semibold tracking-tight">{open ? open.folder.name : 'Projects'}</h2>
+          {/* Only while it holds something: an empty trash is nothing to go and see. */}
+          {trashed > 0 && (
+            <button
+              onClick={onTrash}
+              aria-label={`trash, ${trashed} project${trashed === 1 ? '' : 's'}`}
+              className="-mr-2 flex items-center gap-1.5 rounded-lg px-2 py-1 text-sm opacity-70 hover:opacity-100 hover:bg-current/5"
+            >
+              <TrashIcon className="size-4" />
+              Trash
+              <span className="rounded-full bg-current/10 px-1.5 text-xs tabular-nums">{trashed}</span>
+            </button>
+          )}
+        </div>
 
         {/*
           One field, where there used to be a search and a Create that opened a second field
@@ -145,84 +272,72 @@ export default function Projects({
           </p>
         ) : (
           <ul className="mt-6 grid gap-x-5 gap-y-7 sm:grid-cols-2 lg:grid-cols-3">
-            {shown.map((p) => (
-              <li key={p.slug} className="group">
-                {/* The thumbnail opens it too, for a pointer: an overlay, not a wrapper, since a
-                    <button> may not contain an <iframe>. Not a second control: the name below is
-                    the one a keyboard and a screen reader reach. */}
-                <div className="relative aspect-16/10 overflow-hidden rounded-2xl border border-current/10 bg-current/5 transition group-hover:border-current/30">
-                  {!p.built ? (
-                    /* Before its first build a project's preview is the template, running or
-                       photographed: the one thing not to show as what the project is. */
-                    <div className="absolute inset-0 grid place-items-center bg-linear-to-br from-sky-400/15 via-fuchsia-400/10 to-orange-400/15">
-                      <span className="text-xs opacity-50">not built yet</span>
-                    </div>
-                  ) : p.running && p.url ? (
-                    /*
-                      A running project's card is the running app itself: free, and always
-                      current. A stopped one falls through to the last frame recordShot()
-                      wrote — see "Preview screenshots" in the private design log. (This comment used
-                      to say there was no screenshotter, eight lines above the branch that
-                      renders one.) Three times the card's size scaled back to a third lays
-                      the app out at a desktop width — a card-width viewport would render
-                      its phone layout instead.
-                    */
-                    <iframe
-                      src={p.url}
-                      title={`${p.slug} preview`}
-                      tabIndex={-1}
-                      loading="lazy"
-                      className="absolute left-0 top-0 w-[300%] h-[300%] origin-top-left scale-[0.3333] pointer-events-none border-0 bg-white"
-                    />
-                  ) : p.shotAt ? (
-                    /* Stopped, but it has been photographed: show what it looked like the
-                       last time it ran. The dot below is what says it is not live now. */
-                    <img
-                      src={`/api/projects/${p.slug}/screenshot?v=${encodeURIComponent(p.shotAt)}`}
-                      alt=""
-                      className="absolute inset-0 w-full h-full object-cover object-top"
-                    />
-                  ) : (
-                    <div className="absolute inset-0 grid place-items-center bg-linear-to-br from-emerald-400/10 via-transparent to-sky-400/15">
-                      <span className="text-xs opacity-40">never run</span>
-                    </div>
-                  )}
-                  <div aria-hidden className="absolute inset-0 cursor-pointer" onClick={() => onOpen(p.slug)} />
-                </div>
-
-                <div className="mt-3 flex items-start gap-2">
-                  <span
-                    aria-hidden
-                    className={`mt-1.5 size-1.5 rounded-full shrink-0 ${p.running ? 'bg-emerald-500' : 'bg-current/25'}`}
-                    title={p.running ? `running on :${p.port}` : 'stopped'}
-                  />
-                  <div className="flex-1 min-w-0">
-                    <button
-                      className="block max-w-full truncate text-sm font-medium hover:underline"
-                      onClick={() => onOpen(p.slug)}
-                      aria-label={`open ${p.slug}`}
-                    >
-                      {p.slug}
-                    </button>
-                    <p className="text-xs opacity-50">
-                      {/* The dot's colour, in words. */}
-                      <span className="sr-only">{p.running ? 'Running. ' : 'Stopped. '}</span>
-                      Edited {ago(p.updatedAt)} · {p.turns} turn{p.turns === 1 ? '' : 's'}
-                    </p>
-                  </div>
-                  <button
-                    aria-label={`delete ${p.slug}`}
-                    title="delete project"
-                    className="-mt-1 px-2 py-1 text-sm opacity-40 md:opacity-0 md:group-hover:opacity-40 hover:!opacity-100 hover:text-red-500 disabled:opacity-20"
-                    disabled={busy}
-                    onClick={() => onDelete(p.slug)}
-                  >
-                    ×
-                  </button>
-                </div>
-              </li>
-            ))}
+            {shown.map((item) =>
+              'group' in item ? (
+                <FolderTile
+                  key={`folder ${item.group.folder.id}`}
+                  drop={`folder:${item.group.folder.id}`}
+                  marked={drag?.over === `folder:${item.group.folder.id}`}
+                  folder={item.group.folder}
+                  projects={item.group.projects}
+                  onOpen={() => onFolder(item.group.folder.id)}
+                  items={[
+                    { label: 'Rename', onSelect: () => setRenaming(item.group.folder) },
+                    { label: 'Ungroup', disabled: busy, onSelect: () => onUngroup(item.group.folder.id) },
+                  ]}
+                />
+              ) : (
+                <ProjectCard
+                  key={item.card.slug}
+                  drop={dashboard ? `card:${item.card.slug}` : undefined}
+                  marked={drag?.over === `card:${item.card.slug}`}
+                  lifted={drag?.slug === item.card.slug}
+                  onPointerDown={start(item.card.slug)}
+                  p={item.card}
+                  folder={item.named ? item.card.folder?.name : undefined}
+                  items={cardItems(item.card)}
+                  onOpen={onOpen}
+                />
+              ),
+            )}
           </ul>
+        )}
+        {drag && (
+          <>
+            {/* The card under the pointer, as its name: the card itself stays in the grid, faded. */}
+            <div
+              aria-hidden
+              className="pointer-events-none fixed z-50 rounded-lg border border-current/15 bg-paper px-2.5 py-1 text-sm font-medium shadow-lg"
+              style={{ left: drag.x + 12, top: drag.y + 12 }}
+            >
+              {drag.slug}
+            </div>
+            {/* In an open folder, the way out: fixed at the bottom of the window, so nothing in the grid moves
+                when it appears under the card being dragged. */}
+            {open && (
+              <div
+                data-drop="out"
+                className={`fixed inset-x-4 bottom-4 z-40 mx-auto max-w-xl rounded-2xl border-2 border-dashed px-4 py-5 text-center text-sm backdrop-blur ${
+                  drag.over === 'out' ? 'border-blue-500 bg-blue-500/15' : 'border-current/30 bg-paper/90'
+                }`}
+              >
+                Drop here to take it out of “{open.folder.name}”
+              </div>
+            )}
+          </>
+        )}
+        {moving && (
+          <MoveToFolder
+            slug={moving.slug}
+            folders={folders}
+            current={moving.folder?.id}
+            onPick={(id) => onMove(moving.slug, id)}
+            onCreate={(folderName) => onNewFolder(moving.slug, folderName)}
+            onClose={() => setMoving(null)}
+          />
+        )}
+        {renaming && (
+          <RenameFolder folder={renaming} onRename={(folderName) => onRenameFolder(renaming.id, folderName)} onClose={() => setRenaming(null)} />
         )}
       </div>
     </div>

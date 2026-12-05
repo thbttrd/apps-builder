@@ -1,6 +1,6 @@
 {
   "name": "apps-builder",
-  "version": "0.28.0",
+  "version": "0.32.0",
   "private": true,
   "type": "module",
   "description": "Self-hosted Lovable clone — chat to app, live preview, ship to podman",
@@ -16,7 +16,8 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test --timeout 120000",
     "check": "bun run build && bun run test && bun scripts/check-preview.ts",
-    "release": "bun scripts/release.ts"
+    "release": "bun scripts/release.ts",
+    "instance": "bun scripts/instance.ts"
   },
   "dependencies": {
     "@codemirror/commands": "6.11.2",

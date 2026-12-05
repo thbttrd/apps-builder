@@ -30,6 +30,8 @@ const SHOTS = '.shots'
 /** dataId: names the app's database volume on the cluster (kube.ts), set at its first add_service; a
  *  slug can be renamed, a volume can't. */
 export type Meta = Settings & { usd: number; turns: number; services?: Service[]; dataId?: string }
+/** A dataId as previews.ts makes one: it becomes a volume's name (kube.ts), so nothing else is taken. */
+export const isDataId = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{8}$/.test(v)
 
 /** apps-builder's own files in a project: its metadata, never the app's source (SKIP). */
 export const META_DIR = '.apps-builder'
@@ -99,11 +101,12 @@ export async function readMeta(slug: string): Promise<Meta> {
     gate: isGate(stored.gate) ? stored.gate : undefined,
     design: stored.design === true || undefined,
     budget: isBudget(stored.budget) ? stored.budget : undefined,
+    plannedEffort: stored.plannedEffort === true || undefined,
     usd: stored.usd ?? 0,
     turns: stored.turns ?? 0,
     // Only known names, each once: the list becomes containers (pod.ts).
     services: Array.isArray(stored.services) ? SERVICES.filter((s) => stored.services!.includes(s)) : undefined,
-    dataId: typeof stored.dataId === 'string' && /^[0-9a-f]{8}$/.test(stored.dataId) ? stored.dataId : undefined,
+    dataId: isDataId(stored.dataId) ? stored.dataId : undefined,
   }
 }
 
@@ -230,7 +233,7 @@ export async function requireProject(slug: string): Promise<string> {
  * One definition for the agent's list_files and for the UI's file tree — the two must
  * never disagree about what a project contains.
  */
-const SKIP = new Set(['node_modules', '.git', 'dist', META_DIR])
+export const SKIP = new Set(['node_modules', '.git', 'dist', META_DIR])
 
 /** Every source file in a project, relative to its root, sorted. */
 export async function listFiles(root: string, dir: string = root): Promise<string[]> {

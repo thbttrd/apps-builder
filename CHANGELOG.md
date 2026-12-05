@@ -15,6 +15,91 @@ is reserved for 1.0. Format follows [Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+## [0.32.0] — 2026-12-01
+
+### Added
+
+- **An approved plan gets a ceiling of its own.** The plan's card offers **Build it, up to $5**, $10, $20 or $50
+  (**Go, up to …** on the first step's card under the step gate), and the build then runs step after step within
+  that ceiling, across messages, instead of stopping on Spend per message. Artefacts shows "$2.40 of $10" beside
+  the plan's count, moving as the build spends; a later step's card says what is left. When the ceiling runs
+  short the build closes as below, with "The build spent $9.62 of its $10.", and Go on gives it the same ceiling
+  again. A message that is not the build's, a question or "make the title red", still stops on Spend per
+  message. A restore takes the ceiling back with the plan.
+- **The plan's card says what the build will likely cost.** "Likely cost: about $7 (5 steps, claude-opus-5.5
+  building at medium; from 34 steps built here)", under the smallest ceiling above it, which is listed first and
+  recommended. The figure is the step count times the median cost of a plan step built at that model and effort
+  on this instance; with fewer than ten such steps, a rough guess from the model's prices, and the card says so.
+  Above $50 it recommends $50 and says the build will likely stop before its end. Steps count from this release
+  on: builds traced before it say nothing about their steps' cost.
+- **Build at the planned effort**, a switch in More › Harness (and on the start page's More), off by default. Off,
+  the builder plans at the Thinking set in Settings and builds each step at less, as before. On, the build goes out
+  at the Thinking it planned at, and the plan card's likely cost is worked out for that effort.
+
+### Changed
+
+- **A build that runs out of money mid-plan says where it stopped, in the builder's own words.** When what is
+  left of Spend per message gets under the turn's dearest request and the plan still has steps to do, the builder
+  is told to stop: it saves the plan as it stands and writes a closing message, what is built and what is left,
+  instead of being cut off mid-file. Under it, "Step 1 of 5 built, 4 left." and what was spent, with a **Go on**
+  button that carries on from that step; the same line sits above the preview until the next turn starts. The
+  close may spend a request or two past the limit. A turn with no plan stops as before.
+
+## [0.31.0] — 2026-11-30
+
+### Added
+
+- **The credit left on OpenRouter is in sight.** The projects screen's header says "$12.34 left" beside the
+  version, and an open project's bar shows it after the project's spend, on a computer: "$0.17 · $12.34 left".
+  Pointing at it says when OpenRouter was read. It is the account's credit, or what is left on the key this
+  month when that is less. It moves a minute or two after a turn ends, as OpenRouter books the turn, not with
+  the spend counter. With no key, or when OpenRouter does not answer, it is not shown.
+- **A warning before a message when the credit runs low.** When the credit left is less than one message may
+  spend in the project (More › Harness › Spend per message, $2 unless changed), a line above the composer
+  says so, with both figures and an Add credit link to OpenRouter: the builder may stop mid-turn when it runs
+  out. The message can still be sent. Lower the spend per message below the credit and the line goes. The
+  start page shows the same line, against the spend per message its More is set to.
+
+## [0.30.0] — 2026-11-29
+
+### Added
+
+- **See everything the last turn changed, in one place.** The Code pane has a switch at its top, Files |
+  Changes. Changes shows the newest version (a turn, a save or a restore): which one it is, how many
+  files it changed and how many lines it added and removed; on the left the changed files with their
+  counts, and one section per file with its diff, as the chat draws a write. A created or deleted file is
+  marked as such. A file on the left brings its section into view; "open in Files" opens it in the editor.
+- **And while a turn runs, what it has written so far**, file by file, until it ends and becomes that
+  turn's version. Files is as you left it when you come back to it: tabs, unsaved text and colours.
+- **And what any version changed, from History.** Each row has a Changes button: the Code pane opens on
+  what that version changed, says it is not the newest, and "newest" goes back.
+
+## [0.29.0] — 2026-11-29
+
+### Added
+
+- **Every project card has a ⋯ menu** beside its name, always visible, on a phone as on a computer.
+  Delete is there now: the × it replaces showed on a computer only while the pointer was over the card.
+- **Download a project with its history.** ⋯ › Download saves `<name>.tar.gz`. Unpacked, it is the
+  project's files and its git repository: `git log` there lists every version History shows, and the
+  conversation, the spec and the plan are in it. Its installed packages, its build and its app's
+  database are not.
+- **A deleted project goes to the trash**, and can be put back for 30 days: its files, its history, its
+  conversation, its settings and its app's data, as they were. Delete on a card no longer asks first.
+  While the trash holds something, a Trash link on the dashboard opens it; Delete now there removes a
+  project for good, after a confirm, and after 30 days it goes by itself. Its name is free at once: put
+  back when a new project has taken it, it comes back as `<name>-2`, and the trash says so.
+- **Folders, to keep the iterations of one idea together.** ⋯ › Move to folder… files a project in a
+  folder, or makes a new one with it. On the dashboard a folder is a tile among the cards, showing its
+  newest projects' pictures; a click opens it. Its ⋯ renames it or ungroups it, and a folder whose last
+  project leaves is gone. A project created while a folder is open is made in it. While you search,
+  every project that matches shows as a card, saying which folder it is in.
+- **On a computer, drag a card to file it.** Dropped on another card, the two make a folder, named for
+  what their names share (`tip-splitter-5` and `tip-splitter-6` give "tip-splitter"), ready to be renamed.
+  Dropped on a folder, it joins it. Inside a folder, a place to drop it appears at the bottom, to take it
+  out. Escape, or a drop anywhere else, changes nothing. A click still opens the project, and on a phone
+  a finger scrolls the page as before: there the menu files a card.
+
 ## [0.28.0] — 2026-11-26
 
 ### Changed

@@ -4,16 +4,25 @@
  */
 import { Hono } from 'hono'
 import { getCookie } from 'hono/cookie'
-import { addressOf, viewing } from './previews'
+import { PREVIEW_SUFFIX, addressOf, viewing } from './previews'
 import { GATEWAY_HEADER, ORIGIN_HEADER, matches } from './origin'
+import { slugOfLabel } from './preview-host'
 
 /** The preview cookie's value: POST /api/session hands it out (routes.ts), /_ab/auth checks it. */
 export const PREVIEW_SECRET = Bun.env.AB_PREVIEW_SECRET ?? ''
 
-/** Previews are addressed by the first label of the Host header: <slug>.preview.<domain>. */
-function slugOf(req: Request): string {
-  return (req.headers.get('host') ?? '').split('.')[0] ?? ''
+/**
+ * Previews are addressed by the first label of the Host header: <slug>.preview.<domain>, or on an issue's
+ * instance <slug>--is-131.preview.<domain> (preview-host.ts). undefined for a label that is not one of
+ * this instance's: another issue's, or dev's form on an issue's instance.
+ */
+function slugOf(req: Request): string | undefined {
+  return slugOfLabel((req.headers.get('host') ?? '').split('.')[0] ?? '', PREVIEW_SUFFIX)
 }
+
+/** The answer to a host that is another instance's: a 404 that says which instance this is. */
+const notOurs = (req: Request) =>
+  new Response(`this is instance ${PREVIEW_SUFFIX}: ${req.headers.get('host') ?? 'no host'} is not one of its previews`, { status: 404 })
 
 const preview = new Hono()
 
@@ -41,6 +50,7 @@ preview.all('*', (c): Response | Promise<Response> => {
   // in front of it does. 401, never a page, without it.
   if (!matches(getCookie(c, 'ab_preview'), PREVIEW_SECRET)) return c.body(null, 401)
   const slug = slugOf(c.req.raw)
+  if (slug === undefined) return notOurs(c.req.raw)
   const address = addressOf(slug)
   if (!address) return c.text(`no preview running for "${slug}"`, 503)
   const url = new URL(c.req.url)
@@ -83,6 +93,7 @@ export function dispatch(req: Request, server: Bun.Server<HmrPipe>): Response | 
   const cookie = (req.headers.get('cookie') ?? '').split(';').map((c) => c.trim()).find((c) => c.startsWith('ab_preview='))
   if (!matches(cookie?.slice('ab_preview='.length), PREVIEW_SECRET)) return new Response(null, { status: 401 })
   const slug = slugOf(req)
+  if (slug === undefined) return notOurs(req)
   const address = addressOf(slug)
   if (!address) return new Response('no preview running', { status: 503 })
   const url = new URL(req.url)

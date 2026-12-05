@@ -7,7 +7,9 @@ import { POD_YAML, PREVIEW_IMAGE, SERVICES, type Service, podSpec } from './pod'
 import { type Sync, startSync } from './sync'
 import { screenshot } from './shots'
 import { slugify } from '../shared/slug'
+import { previewLabel } from './preview-host'
 import { COMMIT, checkpoint, editedAt, headSha, isBuilt, pageReplaced, run } from './git'
+import { type Folder, followRename, foldersBySlug, leaveFolder } from './folders'
 import {
   HttpError,
   type Meta,
@@ -25,6 +27,9 @@ import {
 const TEMPLATE = join(import.meta.dir, '..', 'template')
 /** Set in staging; unset locally, where there is no wildcard DNS to point an iframe at. */
 const PREVIEW_DOMAIN = Bun.env.AB_PREVIEW_DOMAIN ?? ''
+/** Set on an issue's instance (`is-131`): its previews are `<slug>--is-131.<domain>` (preview-host.ts).
+ *  api.ts refuses to boot on one that cannot make a DNS label. Unset on dev and staging. */
+export const PREVIEW_SUFFIX = Bun.env.AB_PREVIEW_SUFFIX ?? ''
 const START_TIMEOUT_MS = 30_000
 /** The preview image carries the template's node_modules (deploy/preview.Dockerfile): a project runs
  *  in it only with the template's lockfile, which followTemplate() moves it to. */
@@ -86,10 +91,12 @@ export type Project = Meta & {
    *  rest of the build lands in it — on the app, never on vite's error overlay, and only with a
    *  preview to show. */
   built: boolean
+  /** The folder it is filed in (folders.ts); absent when it is in none. */
+  folder?: Folder
 }
 
 function urlFor(slug: string, address: Address): string {
-  return PREVIEW_DOMAIN ? `https://${slug}.${PREVIEW_DOMAIN}/` : `${address.vite}/`
+  return PREVIEW_DOMAIN ? `https://${previewLabel(slug, PREVIEW_SUFFIX)}.${PREVIEW_DOMAIN}/` : `${address.vite}/`
 }
 
 /** The running preview's address. Every caller is a use of it (the dispatcher's requests, check_app): reapIdle. */
@@ -179,6 +186,8 @@ async function pruneFrames(slug: string): Promise<void> {
 export async function listProjects(): Promise<Project[]> {
   // Disk is the source of truth — a project outlives the process that previews it.
   const entries = await readdir(PROJECTS_DIR, { withFileTypes: true }).catch(() => [])
+  // Read once for the whole listing, not once per project.
+  const folders = await foldersBySlug()
   const projects = await Promise.all(
     entries
       // The same predicate safeSlug() applies, so every downstream call on these names
@@ -186,7 +195,7 @@ export async function listProjects(): Promise<Project[]> {
       // is not its own slugify — and stops one hand-made `My Project/` rejecting the
       // whole Promise.all and 400ing the gallery, /api/health included.
       .filter((e) => e.isDirectory() && e.name === slugify(e.name))
-      .map((e) => projectOf(e.name)),
+      .map((e) => projectOf(e.name, folders)),
   )
   return projects.sort((a, b) => a.slug.localeCompare(b.slug))
 }
@@ -195,9 +204,10 @@ export async function listProjects(): Promise<Project[]> {
  * One project as the listing shows it, without listing the others. A slug that is no project —
  * one deleted meanwhile — reads as an empty one: not running, built, nothing spent.
  */
-export async function projectOf(slug: string): Promise<Project> {
+export async function projectOf(slug: string, folders?: Map<string, Folder>): Promise<Project> {
   const dir = projectDir(slug)
   const live = running.get(slug)
+  const folder = (folders ?? (await foldersBySlug())).get(slug)
   return {
     slug,
     running: live !== undefined,
@@ -208,6 +218,7 @@ export async function projectOf(slug: string): Promise<Project> {
       .catch(() => undefined),
     ...(live && { port: Number(new URL(live.address.vite).port), url: urlFor(slug, live.address), startedAt: live.startedAt }),
     ...(await readMeta(slug)),
+    ...(folder && { folder }),
   }
 }
 
@@ -469,8 +480,9 @@ export async function renameProject(slug: string, name: string): Promise<Project
   // another — but only if the project is ever started again.
   await rename(shotPath(slug), shotPath(to)).catch(() => {})
   await rename(framesDir(slug), framesDir(to)).catch(() => {})
-  // The databases too, and those are not harmless to lose.
+  // The databases too, and those are not harmless to lose. And its folder: a rename keeps it filed.
   await backend.renameData(slug, to)
+  await followRename(slug, to)
   return wasRunning ? startPreview(to) : projectOf(to)
 }
 
@@ -506,6 +518,8 @@ export async function deleteProject(slug: string): Promise<void> {
   await rm(dir, { recursive: true, force: true })
   await rm(shotPath(slug), { force: true })
   await rm(framesDir(slug), { recursive: true, force: true })
+  // Out of its folder, which goes with it when it was the last.
+  await leaveFolder(slug)
 }
 
 /** Every pod this instance runs, the ones a killed predecessor left included. */

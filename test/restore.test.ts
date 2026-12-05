@@ -10,6 +10,7 @@
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { beforeAll, test } from 'bun:test'
+import { readBuild } from '../server/build'
 import { checkpoint, listSnapshots, restoreSnapshot } from '../server/git'
 import { HttpError, shotPath } from '../server/project'
 import { TMP, check } from './fixtures'
@@ -102,4 +103,35 @@ test('guards', async () => {
   }
   check((await status(() => restoreSnapshot(SLUG, '../../etc', 'code+chat'))) === 400, 'a sha that is not a sha is a 400')
   check((await status(() => restoreSnapshot(SLUG, 'deadbee', 'code+chat'))) === 404, 'a sha from nowhere is a 404')
+})
+
+test("a restore to before the approval leaves no ceiling, one to mid-build brings back the build's spend as it was at that version, and the project's spend tally rewinds in neither", async () => {
+  // A project of its own: a plan, then its approval with a $5 ceiling, then two turns of the build.
+  const dir = join(TMP, 'restore-build')
+  const put = (p: string, v: object) => Bun.write(join(dir, p), JSON.stringify(v))
+  const titles = ['Stage', 'Face', 'Outfits']
+  await mkdir(dir, { recursive: true })
+  await Bun.write(join(dir, 'package.json'), '{}')
+  await put('.apps-builder/project.json', { usd: 0.5, turns: 1 })
+  await put('.apps-builder/plan.json', { steps: titles.map((title) => ({ title, contract: 'c', status: 'pending' })) })
+  await Bun.spawn(['git', 'init', '-q'], { cwd: dir }).exited
+  const planned = await checkpoint(dir, 'turn 1: the plan')
+  const turnOf = async (n: number, spent: number, usd: number) => {
+    await put('.apps-builder/build.json', { ceiling: 5, spent, titles })
+    await put('.apps-builder/project.json', { usd, turns: n })
+    await Bun.write(join(dir, 'src/Home.tsx'), `turn ${n}`)
+    return checkpoint(dir, `turn ${n}: the build`)
+  }
+  await turnOf(2, 0.3, 0.8)
+  const mid = await turnOf(3, 2.4, 2.9)
+  await turnOf(4, 4, 4.5)
+  const tally = async () => JSON.parse(await Bun.file(join(dir, '.apps-builder/project.json')).text()).usd
+  await restoreSnapshot('restore-build', planned!, 'code+chat')
+  const before = [await readBuild(dir), await tally()]
+  await restoreSnapshot('restore-build', mid!, 'code')
+  const midway = [(await readBuild(dir))?.spent, await tally()]
+  check(
+    JSON.stringify(before) === '[null,4.5]' && JSON.stringify(midway) === '[2.4,4.5]',
+    `restore: before the approval no ceiling, mid-build its $2.40, and the tally stays at $4.50 -> ${JSON.stringify(before)}, ${JSON.stringify(midway)}`,
+  )
 })

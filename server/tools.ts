@@ -25,7 +25,8 @@ import { DESIGN_ASK, QUESTION, designCard } from './design-card'
 import { SAVE_DESIGN_MD, SAVE_DESIGN_MD_ABOUT, themeOf } from './design-doc'
 import { checkDesign } from './design-check'
 import { type Seer, VIEWPORTS, checkApp } from './pilot'
-import { HELD, type Hold, PLAN, SPEC, askedPlan, gateOf } from './plan'
+import { CLOSE_PLAN, CLOSING, HELD, type Hold, PLAN, SPEC, askedPlan, gateOf } from './plan'
+import { type Build, type Likely, planCard } from './build'
 import { SERVICES, type Service } from './pod'
 import { addService, addressOf, flushPreview, serverLog, startPreview } from './previews'
 import { META_DIR, PLAN_FILE, SPEC_FILE, TURN, diffPath, listFiles, sourcePath, writeJson } from './project'
@@ -94,6 +95,10 @@ type ToolsOf = {
   design?: DesignGate
   /** The app had been built before this turn. The first build's colours would be every file. */
   built?: boolean
+  /** The build that holds for the plan as it now is, if any (build.ts): the plan's card says what is left of it. */
+  build?: () => Build | null
+  /** What a plan of so many steps will likely cost to build (estimate.ts), for its card; null when it cannot say. */
+  likely?: (steps: number) => Promise<Likely | null>
 }
 
 /** Exported for the test suite, which runs them under the real streamText with a mock model. */
@@ -108,6 +113,8 @@ export function tools(
     runs = () => {},
     design = gateFor('off'),
     built = true,
+    build = () => null,
+    likely = async () => null,
   }: ToolsOf = {},
 ) {
   // The artefacts are saved one after another, in the order the calls came: the SDK runs a
@@ -123,6 +130,9 @@ export function tools(
   // the same for every call of one response and longer for each later one.
   let finishedIn: number | undefined
   const held = (messages: readonly unknown[]) => plan.held && messages.length !== finishedIn
+  // The plan's likely cost, worked out when its card is called for (update_plan), for ask_user's
+  // transform, which runs as the call streams in and cannot wait for it.
+  let cost: Likely | null = null
   // The examples are checked one at a time, in the order the calls came, so two for one id in
   // a message are judged in order, and design.json is written by one of them at a time.
   const inCheckOrder = queue()
@@ -138,9 +148,9 @@ export function tools(
   // undo the others. read_file waits its turn too. The holds are checked before this, as each
   // call starts (see update_plan).
   const change = queue()
-  /** Why a change may not be made now — the design comes first, or the plan is held — or null. */
+  /** Why a change may not be made now — the design comes first, the plan is held, or the money is spent — or null. */
   const blocked = (messages: readonly unknown[], what: 'Not written' | 'Not added') =>
-    holds(design) ? designFirst(what, design) : held(messages) ? HELD : null
+    holds(design) ? designFirst(what, design) : held(messages) ? HELD : plan.closing ? CLOSING : null
   // What a write or an edit changed, kept once it has landed and in the change queue, for its
   // row in the chat (GET /diffs/:id); and what the turn found in a file before its first change
   // to it, for the code pane's colours (TURN) — except in the first build, whose files are all
@@ -351,6 +361,13 @@ export function tools(
         // start, so it holds whatever order the calls come in — GLM sent save_spec and
         // update_plan in one message (tip-splitter-3, 2026-09-27).
         if (holds(design)) return designFirst('Plan not saved', design)
+        // Told to close (closer): the plan as it stands is saved, for the note and the next turn,
+        // and no gate is put to the person — the closing words come next, and the turn ends on them.
+        if (plan.closing) {
+          plan.was = input
+          await save(PLAN_FILE, input)
+          return CLOSE_PLAN
+        }
         // Decided before the first await, which is what makes a hold hold: the SDK starts a
         // message's tools in their order (Promise.all over the calls, each through the same
         // awaits), so a write later in the same message runs after this line. Measured
@@ -359,10 +376,13 @@ export function tools(
         const next = gateOf(gate, plan.held ? before : plan.was, input)
         if (next.hold && !plan.held) {
           before = plan.was
+          plan.toBuild = next.build
           if (input.steps.every((s) => s.status === 'done')) finishedIn = messages.length
         }
         plan.was = input
         plan.held ||= next.hold
+        // A card that offers the ceilings says what the build will likely cost (planCard).
+        if (next.hold && next.build && !build()) cost = await likely(input.steps.length).catch(() => null)
         await save(PLAN_FILE, input)
         return next.say
       },
@@ -379,9 +399,17 @@ export function tools(
       // the chat draws it above the question, formatted, from the live event and from chat.json
       // alike, and keeps it after the answer. Parsed as the call streams in, so an update_plan
       // in the same message has not run yet and the call goes without one, as calls did before.
-      inputSchema: z
-        .object({ questions: z.array(QUESTION).min(1) })
-        .transform((input) => (plan.held && plan.was ? { ...input, plan: askedPlan(gate, plan.was) } : input)),
+      // A hold that asks whether to build makes it the plan's card: code words its options, the
+      // build's ceilings or what is left of one (planCard).
+      inputSchema: z.object({ questions: z.array(QUESTION).min(1) }).transform((input) =>
+        plan.held && plan.was
+          ? {
+              ...input,
+              ...(plan.toBuild && { questions: planCard(input.questions, gate, build(), cost) }),
+              plan: askedPlan(gate, plan.was),
+            }
+          : input,
+      ),
     }),
     // No execute() either: the loop stops on it, as on ask_user, and the answer is the next
     // message. The card is built by code (designCard) in the transform, into the call's own

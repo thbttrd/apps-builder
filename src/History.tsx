@@ -8,9 +8,19 @@ import { useChat, useLatest } from './hooks'
  * The project's timeline, which is its git log: one entry per turn, hand edit and
  * restore. Clicking one puts the files back — as a new commit on top, so the snapshot
  * you left is still in the list and going back is itself something you can go back from.
+ * Each one's Changes shows what it changed, in the code pane's Changes view.
  * It starts at the first build: everything before it is the template (see listSnapshots).
  */
-export default function History({ slug, onChange }: { slug: string; onChange: () => void }) {
+export default function History({
+  slug,
+  onChange,
+  onChanges,
+}: {
+  slug: string
+  onChange: () => void
+  /** A row's Changes: what that version changed, in the code pane; null for the current one, the newest. */
+  onChanges: (sha: string | null) => void
+}) {
   const [timeline, setTimeline] = useState<Timeline>({ head: '', snapshots: [] })
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState<string | null>(null)
@@ -73,7 +83,7 @@ export default function History({ slug, onChange }: { slug: string; onChange: ()
            height, so a row is always as thick as its picture. The text column is
            min-w-0: without it the flex item's automatic minimum is its content, and a long
            unbroken subject would push the picture out of the pane sideways. */
-        <ul className="divide-y divide-current/10">
+        <ul aria-label="versions" className="divide-y divide-current/10">
           {timeline.snapshots.map((s) => {
             const current = s.sha === timeline.head
             return (
@@ -116,6 +126,14 @@ export default function History({ slug, onChange }: { slug: string; onChange: ()
                         </button>
                       </>
                     )}
+                    {/* A read, so never disabled: what a version changed can be looked at mid-turn. */}
+                    <button
+                      className="px-1 py-2 md:py-1.5 text-sm opacity-70 hover:opacity-100"
+                      onClick={() => onChanges(current ? null : s.sha)}
+                      title="what this version changed, in the code pane"
+                    >
+                      Changes
+                    </button>
                   </div>
                 </div>
 

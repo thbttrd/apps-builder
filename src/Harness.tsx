@@ -21,7 +21,8 @@ const GATES: { value: Gate; label: string; about: string }[] = [
 
 /**
  * More › Harness: how the builder works through a build — when it stops for the person (the
- * gate), whether it proposes a design before building, and what one message may spend. Stored in project.json and read at
+ * gate), whether it proposes a design before building, whether it builds at the effort it planned at,
+ * and what one message may spend. Stored in project.json and read at
  * the start of each turn; tool results are what tell the model (server/plan.ts, gateOf), never
  * the system prompt. On the start page, the same choices for the project about to be made.
  *
@@ -33,6 +34,7 @@ export default function Harness({ target }: { target: Target }) {
   const [gate, setGate] = useState<Gate>(target.settings.gate ?? 'step')
   const [design, setDesign] = useState(target.settings.design ?? false)
   const [budget, setBudget] = useState<Budget>(target.settings.budget ?? DEFAULT_BUDGET)
+  const [planned, setPlanned] = useState(target.settings.plannedEffort ?? false)
   const [error, setError] = useState<{ at: keyof SettingsChange; text: string } | null>(null)
 
   /** Shown at once, sent, and put back if refused. */
@@ -114,6 +116,30 @@ export default function Harness({ target }: { target: Target }) {
         <Problem at="design" error={error} />
       </fieldset>
       <fieldset className="space-y-2">
+        <legend className={`mb-2 ${LEGEND}`}>Effort</legend>
+        <label className={tile(planned)}>
+          <input
+            type="checkbox"
+            role="switch"
+            checked={planned}
+            onChange={() => {
+              const next = !planned
+              setPlanned(next)
+              void save({ plannedEffort: next }, () => setPlanned(!next))
+            }}
+            className="mt-0.5 size-4 shrink-0 accent-blue-600"
+          />
+          <span className="min-w-0">
+            <span className="block text-base md:text-sm font-medium">Build at the planned effort</span>
+            <span className="block opacity-60">
+              Off, it plans at the Thinking set in Settings and builds each step at less, which is quicker and cheaper. On,
+              it builds at the Thinking it planned at, and the plan’s likely cost follows.
+            </span>
+          </span>
+        </label>
+        <Problem at="plannedEffort" error={error} />
+      </fieldset>
+      <fieldset className="space-y-2">
         <legend className={`mb-2 ${LEGEND}`}>Spend per message</legend>
         <div className={`${GROUP} flex flex-wrap w-fit`} role="group" aria-label="spend per message">
           {BUDGETS.map((b) => (
@@ -134,8 +160,9 @@ export default function Harness({ target }: { target: Target }) {
           ))}
         </div>
         <p className="opacity-60">
-          Once a message has cost this much, the builder stops where it is and says so; “continue” gives it as much
-          again. On GLM, {dollars(DEFAULT_BUDGET)} is about a hundred steps; on Sonnet, about thirty.
+          Once a message has cost this much, the builder stops and says so, mid-plan in its own closing words;
+          “continue” gives it as much again. A plan approved on its card is built within the ceiling chosen there
+          instead. On GLM, {dollars(DEFAULT_BUDGET)} is about a hundred steps; on Sonnet, about thirty.
         </p>
         <Problem at="budget" error={error} />
       </fieldset>
