@@ -6,6 +6,7 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { afterEach, expect, test } from 'bun:test'
+import { MAX_COPY, copyFile } from '../server/assets'
 import { type Sync, startSync } from '../server/sync'
 import { TMP } from './fixtures'
 
@@ -142,6 +143,28 @@ test('a binary file arrives byte for byte', async () => {
   await sync.flush()
   expect(pod.get('public/noise.bin')?.equals(bytes)).toBe(true)
 })
+
+test('a binary file brought in reaches the fake pod byte for byte', async () => {
+  // copy_file at its largest (MAX_COPY), from a local upstream as its own checks use: a push of its own,
+  // under the control port's 32 MiB, and not one sync leaves out.
+  await scaffold()
+  sync = await startSync(dir, control, TOKEN)
+  const bytes = Buffer.from(crypto.getRandomValues(new Uint8Array(MAX_COPY)))
+  const upstream = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response(bytes) })
+  try {
+    const out = await copyFile(
+      dir,
+      { url: `http://127.0.0.1:${upstream.port}/big.glb`, path: 'public/models/big.glb', licence: 'CC0', source: 'https://example.com/big' },
+      { isPrivate: (ip) => ip !== '127.0.0.1', plainHttp: true },
+    )
+    expect('copied' in out).toBe(true)
+  } finally {
+    upstream.stop(true)
+  }
+  await sync.flush()
+  expect(pod.get('public/models/big.glb')?.equals(bytes)).toBe(true)
+  expect(pod.get('ASSETS.md')?.toString()).toContain('| public/models/big.glb |')
+}, 20_000)
 
 test('stop() ends the watcher; later writes are not pushed', async () => {
   await scaffold()

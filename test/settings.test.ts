@@ -220,11 +220,20 @@ test('history sent', async () => {
     const msgs = answer(past, message) ?? [...past, { role: 'user' as const, content: message }]
     return JSON.stringify(((await bodyFor({}, unreasoned(msgs, reasonedFrom(model, past)))).messages ?? []) as Sent[])
   }
+  // The history as stored, every part and option of it: chat.json is written from the messages
+  // the turn holds (agent.ts), and the Thinking panels read every reasoning from there.
+  const stored = JSON.stringify(earlier)
   // A new message: every earlier turn is over, and none of its thinking goes.
   const fresh = await sent([...earlier, resultOf('q', 'ask_user', 'no preference')], 'go')
   check(
     !/THOUGHT/.test(fresh) && fresh.includes('"read_file"') && fresh.includes('"ask_user"'),
     `a new message: no earlier reasoning is sent, in either field, and the calls still are (${fresh.match(/THOUGHT/g)?.length ?? 0} left)`,
+  )
+  // Checked after the call that cuts the most: a strip made on the stored messages themselves, or
+  // on their parts' providerOptions, sends the same body and changes what chat.json keeps.
+  check(
+    JSON.stringify(earlier) === stored,
+    'and the stored history is not changed: chat.json keeps every reasoning for the Thinking panels',
   )
   // An answer continues the turn that asked, whose thinking Anthropic wants back; the turn
   // before it is over. The step that only reasoned has nothing left, and is not sent at all.
@@ -253,10 +262,6 @@ test('history sent', async () => {
   // history, 5-10x what the strip saved (dev's traces, 2026-10-22). The prefix it cached stays the prefix.
   const claude = await sent([...earlier, resultOf('q', 'ask_user', 'no preference')], 'go', 'anthropic/claude-x')
   check(claude.includes('OLD THOUGHT') && claude.includes('ASKING THOUGHT'), "an Anthropic model: every past turn's reasoning is sent")
-  check(
-    JSON.stringify(earlier[1]).includes('OLD THOUGHT'),
-    'and the stored history is not changed: chat.json keeps every reasoning for the Thinking panels',
-  )
 })
 
 test('validation', async () => {

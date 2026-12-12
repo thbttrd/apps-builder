@@ -15,6 +15,64 @@ is reserved for 1.0. Format follows [Keep a Changelog](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Added
+
+- **three.js is in every project.** The template carries `three` and `@types/three` 0.187.0, so the builder
+  imports three.js and its addons (`three/addons/controls/OrbitControls.js`, `three/addons/loaders/GLTFLoader.js`…)
+  the way it imports React, with nothing installed, and its prompt says so. Each existing project moves to the
+  new dependencies at its next start, in one "template: dependencies updated" version. The preview image is
+  rebuilt with them.
+- **The builder aims its looks.** It can look at one element alone (a button, the canvas), zoomed in two or three
+  times, or at the same page on a phone, a tablet and a desktop side by side in one labelled picture, which is
+  what its check_app row then shows. A look at something that is not on the page says so and takes no picture. On
+  a model that cannot read images, the describer is shown the aimed picture.
+- **The builder brings real assets in.** A new tool, `copy_file`, copies a file from a public https address into
+  the project under `public/`: a glTF or GLB model, a texture, an HDRI, a font, a sound, an image, binary or not.
+  Its row reads "copy file public/models/chair.glb · 2.4 MB · CC0 · polyhaven.com", and `ASSETS.md`, at the
+  project's root, lists each file brought in with its address, page, licence, size, sha256 and date. The fetch
+  is the relay's, public addresses only. Refused, with one sentence saying why: a file over 16 MB, more than
+  100 MB under `public/` in all, a path outside `public/` or through a symlink, a page or a script (html, svg,
+  xml, js, or sent as one), a call naming no licence, an answer that is not a 200.
+- **A binary file in the Code pane** shows its size and, when it was brought in, where it came from and under
+  what licence; an image is shown as the image. Changes lists a binary file with its size.
+
+### Changed
+
+- **A write that changed nothing says refused in the chat.** While the plan waits for your answer, while the
+  design comes first, or once the message's money is spent, the builder's writes are refused, and their rows used
+  to read like any other: "write file src/Late.tsx", as if the file had changed. They read "write file
+  src/Late.tsx · refused" now, the path faded, with nothing to open. The same for an edit that could not be made,
+  a delete that was refused and a file the builder may not touch, and for the history after a reload. Those
+  writes no longer move the code pane to the file they named.
+- **The builder sees its own screenshots, on a model that reads images** (Claude Opus 5.5, Sonnet 5.5 and the
+  others the catalog says read images). check_app's look sends it the screenshot itself instead of a
+  describer's four sentences, and it is told to fix everything wrong it sees, not only what it set out to
+  check. Expanding a check_app row that looked shows the picture it saw; one no longer kept says so. Only the
+  newest three pictures go out with each request. On the house model, GLM-5.3, and any other model that
+  cannot read images, looks work as before.
+- **check_app says whether WebGL drew.** On a page that asks for a WebGL context, the builder's check report
+  says so in one line, "webgl2: drawn (software renderer in the check: slow here, not for the person)". Where the
+  check's browser has no WebGL, as staging's has none today, the report says instead, under a heading of its
+  own, NO WEBGL IN THE CHECK, that this is the check's limit and not a bug in the app: the builder checks the rest
+  of the page, says the 3D view was not checked, and no longer writes a fallback renderer only to see it there.
+  A page that never asks for WebGL gets no line. A canvas that refuses WebGL because it already holds a 2d
+  context, which this browser would have given, is listed under errors, as the app's own bug.
+- **Asked for more than it can reach (AAA, photoreal, a game engine), the builder's first question offers the
+  best it has** and recommends it: three.js with real free models, textures and lighting, brought in with
+  `copy_file`. It names what stays out of reach and what would lift it, and never calls something "not possible"
+  when it is only not possible here. Its prompt lists free sources by need, with their licences (Poly Haven,
+  ambientCG, Khronos glTF-Sample-Assets, Kenney, Quaternius, MakeHuman and MPFB, Google Fonts), and step 1 of a
+  3D app is its scene in three.js, with its real assets from the start when the spec calls for them.
+
+### Fixed
+
+- **A restore that keeps the conversation now tells the builder when the plan or the spec went back too.** Its
+  note in the chat says which; before, the builder carried on from the plan as it had last saved it, not the one
+  the restore put back, and could stop to ask about a step as if it had just finished it.
+- **The Preview pane shows the app as soon as the builder's check starts it.** When the preview was stopped
+  and the builder checked the app during a message, which starts it, the pane went on offering "start preview"
+  until the message ended. It now shows the running app as that check finishes.
+
 ## [0.32.0] — 2026-12-01
 
 ### Added

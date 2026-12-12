@@ -1,7 +1,8 @@
 /**
  * A turn's stream as the server sends it: what the live bubble says the model is doing, the
  * reasoning paced out and flushed, live and reloaded agreeing through the real streamText over
- * a mock model, a stream stopped or broken mid-reasoning, and the trace line of a step.
+ * a mock model, a stream stopped or broken mid-reasoning, the trace line of a step, and a
+ * refused write's row.
  */
 import { test } from 'bun:test'
 import { stepCountIs, streamText, tool } from 'ai'
@@ -9,6 +10,7 @@ import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test'
 import type { LanguageModelV3StreamPart } from '@ai-sdk/provider'
 import { z } from 'zod'
 import { EVERY_MS } from '../server/activity'
+import { HELD } from '../server/plan'
 import { stepLine } from '../server/trace'
 import { toTurns } from '../src/turns'
 import { tail } from '../src/thoughts'
@@ -440,3 +442,52 @@ test('the trace: one line per request, with what OpenRouter says of it', async (
   )
 })
 
+
+test("a refused write, live and reloaded, through the server's own loop", async () => {
+  // The SDK hands relay() what a tool answered as it is, and stores it in chat.json wrapped
+  // ({ type: 'text', value }, a throw as 'error-text'): both are read here as they come. A write
+  // the gate held, a write that threw on its path, a delete that landed and an edit that did.
+  const sdk = streamText({
+    model: new MockLanguageModelV3({
+      doStream: [
+        {
+          stream: convertArrayToReadableStream([
+            { type: 'stream-start', warnings: [] },
+            { type: 'tool-call', toolCallId: 'h', toolName: 'write_file', input: JSON.stringify({ path: 'src/Late.tsx', content: 'x' }) },
+            { type: 'tool-call', toolCallId: 't', toolName: 'write_file', input: JSON.stringify({ path: 'node_modules/x.js', content: '' }) },
+            { type: 'tool-call', toolCallId: 'd', toolName: 'delete_file', input: JSON.stringify({ path: 'src/Old.tsx' }) },
+            { type: 'tool-call', toolCallId: 'e', toolName: 'edit_file', input: JSON.stringify({ path: 'src/Home.tsx', old_string: 'a', new_string: 'b' }) },
+            { type: 'finish', finishReason: { unified: 'tool-calls', raw: undefined }, usage },
+          ] satisfies LanguageModelV3StreamPart[]),
+        },
+      ],
+    }),
+    prompt: 'build it',
+    tools: {
+      write_file: tool({
+        inputSchema: z.object({ path: z.string(), content: z.string() }),
+        execute: async ({ path }): Promise<string> => {
+          if (path.startsWith('node_modules/')) throw new Error('not a source file')
+          return HELD
+        },
+      }),
+      delete_file: tool({ inputSchema: z.object({ path: z.string() }), execute: async ({ path }) => `deleted ${path}` }),
+      edit_file: tool({
+        inputSchema: z.object({ path: z.string(), old_string: z.string(), new_string: z.string() }),
+        execute: async ({ path }) => `edited ${path}`,
+      }),
+    },
+    stopWhen: stepCountIs(1),
+  })
+  const whole = await relayed(sdk.fullStream)
+  const persisted = toTurns(JSON.parse(JSON.stringify([{ role: 'user', content: 'build it' }, ...(await sdk.steps).flatMap((s) => s.response.messages)])))
+  const settled = whole.events.flatMap((e) => (e.type === 'tool' && e.done ? [`${e.id}${e.refused ? ' refused' : ''}`] : []))
+  check(
+    whole.error === undefined && settled.sort().join(', ') === 'd, e, h refused, t refused',
+    `sdk: relay() marks the held write and the one that threw refused, not the delete and the edit that landed -> ${settled.join(', ')}${whole.error ? ` (${String(whole.error)})` : ''}`,
+  )
+  check(
+    JSON.stringify(whole.flow) === JSON.stringify(replyOf(persisted[1])?.flow),
+    `sdk: and what chat.json stored reloads to the same rows -> ${JSON.stringify(replyOf(persisted[1])?.flow)}`,
+  )
+})

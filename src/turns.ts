@@ -5,13 +5,20 @@
  */
 import type { AskedPlan, ChatEvent as Event } from './api'
 import { type Question, isAsk, pending } from '../shared/ask'
-import { toolDetail } from '../shared/labels'
+import { refusedWrite, toolDetail } from '../shared/labels'
 
 /**
  * One tool call's row: the tool, and what it is about (labels.ts) once its arguments have
- * streamed. `done` once the call has run: a write or an edit then has its diff to show (Chat).
+ * streamed. `done` once the call has run: a write or an edit then has its diff to show (Chat),
+ * unless it is `refused` — it changed nothing (refusedWrite), and the row says so.
  */
-export type Tool = { id: string; name: string; detail?: string; done?: true }
+export type Tool = { id: string; name: string; detail?: string; done?: true; refused?: true }
+
+/** Whether a row opens on what its call changed (WriteRow): a write or an edit that ran and changed something. */
+export const opensDiff = (t: Tool) => !!(t.done && t.detail && !t.refused && (t.name === 'write_file' || t.name === 'edit_file'))
+
+/** A check_app row that looked: `look` is the last part of its detail (shared/labels.ts). Its id names its picture. */
+export const looked = (tool: Tool) => tool.name === 'check_app' && !!tool.detail?.split(' · ').includes('look')
 
 /**
  * `note` is a user turn the server wrote, not the person: ✎ files changed outside the
@@ -90,7 +97,13 @@ export function fold(t: Reply, e: Event): Reply {
     }
   }
   if (e.type !== 'tool') return t
-  const row: Tool = { id: e.id, name: e.name, ...(e.path && { detail: e.path }), ...(e.done && { done: true as const }) }
+  const row: Tool = {
+    id: e.id,
+    name: e.name,
+    ...(e.path && { detail: e.path }),
+    ...(e.done && { done: true as const }),
+    ...(e.refused && { refused: true as const }),
+  }
   if (flow.some((s) => s.kind === 'tools' && s.tools.some((x) => x.id === e.id))) {
     return { ...t, flow: flow.map((s) => (s.kind === 'tools' ? { ...s, tools: s.tools.map((x) => (x.id === e.id ? row : x)) } : s)) }
   }
@@ -107,13 +120,49 @@ export const said = (t: Reply, line: string) => fold(t, { type: 'text', text: `$
  * A stored part as the live event that carried it, or null for one no event draws. `t` is the
  * turn so far: a block of words after others gets the paragraph break relay() puts in front of
  * it. `id` stands in for a call stored without one, so two such rows do not fold into one.
+ * `refused` is the calls whose stored result says they changed nothing (refusals).
  */
-function storedEvent(p: Part, t: Reply, id: string): Event | null {
+function storedEvent(p: Part, t: Reply, id: string, refused: ReadonlySet<string>, results: ReadonlyMap<string, unknown>): Event | null {
   if (p.type === 'reasoning' && p.text) return { type: 'thought', text: p.text, fresh: true }
   if (p.type === 'text' && p.text?.trim()) return { type: 'text', text: (spoke(t) ? '\n\n' : '') + p.text.trimStart() }
   if (p.type === 'tool-call' && !isAsk(p.toolName))
-    return { type: 'tool', id: p.toolCallId || id, name: p.toolName ?? '', path: toolDetail(p.toolName ?? '', p.input), done: true }
+    return {
+      type: 'tool',
+      id: p.toolCallId || id,
+      name: p.toolName ?? '',
+      // The stored result too: a copy_file row says the size its answer gave.
+      path: toolDetail(p.toolName ?? '', p.input, p.toolCallId ? results.get(p.toolCallId) : undefined),
+      done: true,
+      ...(p.toolCallId && refused.has(p.toolCallId) && { refused: true as const }),
+    }
   return null
+}
+
+/**
+ * The ids of the stored calls that changed nothing (refusedWrite), so a reload marks their rows as
+ * relay() did live. A result comes in the `tool` message after its call, so it is read first. The
+ * SDK stores what a tool answered as `{ type: 'text', value }`, and a call that threw or would not
+ * parse as `error-text`: the write tools answer only text, so any other output is a failure.
+ */
+function refusals(messages: StoredMessage[]): Set<string> {
+  const ids = new Set<string>()
+  for (const m of messages) {
+    if (m.role !== 'tool' || !Array.isArray(m.content)) continue
+    for (const p of m.content as Result[]) {
+      if (p.type === 'tool-result' && p.toolCallId && refusedWrite(p.toolName ?? '', p.output?.value, p.output?.type !== 'text')) ids.add(p.toolCallId)
+    }
+  }
+  return ids
+}
+
+/** Each call's stored result by its id, as the live row had it from tool-result (a copy_file's size). */
+function resultsOf(messages: StoredMessage[]): Map<string, unknown> {
+  const out = new Map<string, unknown>()
+  for (const m of messages) {
+    if (m.role !== 'tool' || !Array.isArray(m.content)) continue
+    for (const p of m.content as { toolCallId?: string; output?: unknown }[]) if (p.toolCallId) out.set(p.toolCallId, p.output)
+  }
+  return out
 }
 
 const isNote = (text: string) => /^[✎⟲◆⚠]/.test(text)
@@ -145,6 +194,8 @@ export type StoredMessage = { role: string; content: unknown }
  */
 export function toTurns(messages: StoredMessage[]): Turn[] {
   const turns: Turn[] = []
+  const refused = refusals(messages)
+  const results = resultsOf(messages)
   let h = 0x811c9dc5
   for (const [k, m] of messages.entries()) {
     const answer = m.role === 'tool' ? answerIn(m.content) : undefined
@@ -165,7 +216,7 @@ export function toTurns(messages: StoredMessage[]): Turn[] {
       let turn: Reply = last?.role === 'assistant' ? last : reply(id)
       const list: Part[] = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : Array.isArray(m.content) ? m.content : []
       for (const [j, p] of list.entries()) {
-        const e = storedEvent(p, turn, `${k}.${j}`)
+        const e = storedEvent(p, turn, `${k}.${j}`, refused, results)
         if (e) turn = fold(turn, e)
       }
       if (plan) turn = { ...turn, plan }
@@ -208,6 +259,8 @@ function mix(h: number, ...pieces: string[]): number {
 }
 
 type Part = { type?: string; text?: string; toolCallId?: string; toolName?: string; input?: unknown }
+/** A part of a stored `tool` message: a call's result. */
+type Result = { type?: string; toolCallId?: string; toolName?: string; output?: { type?: string; value?: unknown } }
 
 /** What a stored message's parts are for its turn's id and its user text: the words, the rows' call ids, the thoughts, the plan. */
 function parts(content: unknown): { texts: string[]; calls: string[]; thoughts: string[]; plan?: AskedPlan } {

@@ -15,7 +15,7 @@ import type { TextStreamPart, ToolSet } from 'ai'
 import { type Activity, type Thought, type activityOf, paceOf, traceOf } from './activity'
 import type { AskedPlan } from './plan'
 import { type Question, isAsk } from '../shared/ask'
-import { toolDetail } from '../shared/labels'
+import { refusedWrite, toolDetail } from '../shared/labels'
 
 /** The trace's clock and paceOf's timer: the real ones, unless a check holds them. */
 export type Clock = { now: () => number; every: (flush: () => void, ms: number) => unknown; stop: (tick: unknown) => void }
@@ -28,8 +28,9 @@ export type ChatEvent =
    * the three that means the filesystem has actually changed. Measured 2026-09-21: a
    * write_file's `tool-call` arrived 13.8s before the file existed, because every tool in
    * one assistant message executes only once that message has finished streaming.
+   * `refused`, with `done`: a write, an edit or a delete that changed nothing (refusedWrite).
    */
-  | { type: 'tool'; id: string; name: string; path?: string; done?: true }
+  | { type: 'tool'; id: string; name: string; path?: string; done?: true; refused?: true }
   /** Told to the model before the user's message — after it, when the message answers a
    *  question: files changed outside the chat. `after`: at the end of the turn instead —
    *  the ⚠ of a reply cut off at its output limit (cutOffNote). */
@@ -116,21 +117,25 @@ export async function relay<T extends ToolSet>(
         send({ type: 'tool', id: part.id, name: part.toolName })
       else if (part.type === 'tool-call')
         send({ type: 'tool', id: part.toolCallId, name: part.toolName, path: toolDetail(part.toolName, part.input) })
-      // The file is on disk by now. This is what the code pane refetches on.
+      // The file is on disk by now. This is what the code pane refetches on — unless the
+      // write said no: the gate holds it, say, while the plan waits for the person.
       else if (part.type === 'tool-result')
         send({
           type: 'tool',
           id: part.toolCallId,
           name: part.toolName,
-          path: toolDetail(part.toolName, part.input),
+          // The result too: a copy_file row says the size its answer gives.
+          path: toolDetail(part.toolName, part.input, part.output),
           done: true,
+          ...(refusedWrite(part.toolName, part.output) && { refused: true as const }),
         })
       // A refused tool is still a done tool as far as the row is concerned. This
       // became reachable when the agent's three tools moved onto sourcePath(), which
       // throws for anything under node_modules/.git/dist/.apps-builder — before that
       // no tool here could throw. `ai` 7 enqueues a `tool-error` part and keeps the
       // loop going, so the model gets the refusal and the turn survives; without this
-      // branch the row never receives `done` and spins for the rest of the session.
+      // branch the row never receives `done` and spins for the rest of the session. A write
+      // that threw wrote nothing, and its row says refused.
       else if (part.type === 'tool-error')
         send({
           type: 'tool',
@@ -138,6 +143,7 @@ export async function relay<T extends ToolSet>(
           name: part.toolName,
           path: toolDetail(part.toolName, part.input),
           done: true,
+          ...(refusedWrite(part.toolName, undefined, true) && { refused: true as const }),
         })
       else if (part.type === 'error') throw part.error
     }

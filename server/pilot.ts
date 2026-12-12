@@ -1,7 +1,7 @@
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
-import { type Browser, type Locator, type Page, chromium } from 'playwright-core'
+import { type Browser, type BrowserContext, type Locator, type Page, chromium } from 'playwright-core'
 import { AUDIT, offTokens } from './design-check'
 import { chromePath } from './shots'
 
@@ -9,7 +9,8 @@ import { chromePath } from './shots'
  * The agent's eyes: load a running preview in headless chromium and say, in text, whether
  * it works. See the private design log *Browser pilot* for the perception order this follows —
  * compile overlay, then crash, then the aria tree. Pixels only when the model asks for a look,
- * and then as words: the screenshot goes to a describer (Seer), never to the model.
+ * and then to whatever answers it (Seer): the builder itself on a model that reads images, a
+ * describer's words on one that cannot (looks.ts).
  *
  * playwright-core pinned to 1.65.1, the release built against chromium_headless_shell-1255:
  * that build has to be in ~/.cache/ms-playwright (shots.ts takes the newest one there). The
@@ -94,7 +95,7 @@ export const VIEWPORTS = {
   tablet: { width: 820, height: 1180 },
   mobile: { width: 390, height: 844 },
 } as const
-type Viewport = keyof typeof VIEWPORTS
+export type Viewport = keyof typeof VIEWPORTS
 
 /**
  * One thing to do to the page before it is reported on. `target` is written the way the
@@ -104,10 +105,22 @@ type Viewport = keyof typeof VIEWPORTS
 export type Step = { do: 'click' | 'fill' | 'press' | 'wait'; target?: string; value?: string }
 
 /**
- * Answers a question about a screenshot. Supplied by the caller — the agent loop owns the
- * model, the key and the turn's cost tally; this file only owns the browser.
+ * What a look puts in the report, from the screenshot and the builder's question, if it asked one.
+ * Supplied by the caller (looks.ts lookFor) — the agent loop owns the model, the key and the turn's
+ * cost tally; this file only owns the browser.
  */
-export type Seer = (jpeg: Uint8Array, question: string) => Promise<string>
+export type Seer = (jpeg: Uint8Array, question?: string) => Promise<string>
+
+/**
+ * A look: what answers it, the builder's question if it asked one, and where it aims. `target` is one element,
+ * written as the outline prints it or as a bare role or tag (`canvas`), shot alone with LOOK_MARGIN around it,
+ * `zoom` times the detail; `viewports` the same page at each size, side by side in one picture (sheetOf). With
+ * none of them, the viewport, as it was.
+ */
+export type Look = { question?: string; see: Seer; target?: string; zoom?: number; viewports?: Viewport[] }
+
+/** Around a target's shot, so its edges and what touches them are in the picture, in CSS pixels. */
+export const LOOK_MARGIN = 16
 
 /** Every wait inside a step. A step that needs longer is a bug to report, not wait out. */
 const STEP_MS = 5000
@@ -123,7 +136,7 @@ export async function checkApp(
   path = '/',
   viewport: Viewport = 'desktop',
   steps: Step[] = [],
-  look?: { question: string; see: Seer },
+  look?: Look,
   /** An approved design's tokens (design-doc.ts themeOf): what the page paints off them is OFF-DESIGN. */
   design?: Record<string, string>,
 ): Promise<string> {
@@ -157,11 +170,14 @@ async function inspect(
   url: string,
   viewport: Viewport,
   steps: Step[],
-  look?: { question: string; see: Seer },
+  look?: Look,
   design?: Record<string, string>,
 ): Promise<string> {
   const origin = new URL(url).origin
-  const context = await (await getBrowser()).newContext({ viewport: VIEWPORTS[viewport] })
+  // A zoomed look renders the page at that many device pixels per CSS pixel from the start: the layout is the
+  // same, and the target's shot has the detail. Only then: it is that many times the pixels to rasterise.
+  const scale = look?.target && look.zoom ? look.zoom : 1
+  const context = await (await getBrowser()).newContext({ viewport: VIEWPORTS[viewport], deviceScaleFactor: scale })
   try {
     // The page is LLM-written code. It gets its own origin and nothing else: no the git server, no
     // metadata endpoint, no exfiltration by <img src>. Websockets (vite's HMR) are not
@@ -180,6 +196,8 @@ async function inspect(
     // fix in the same-origin relay (fetch-relay.mjs), which this browser can reach.
     const blocked = tally(BLOCKED_MAX, 'refused requests')
     const direct = tally(BLOCKED_MAX, 'direct reads')
+    // Before any of the page's own scripts: which WebGL context it asks for, and whether it gets one.
+    await context.addInitScript(watchWebgl)
     await context.route('**/*', (r) => {
       const u = r.request().url()
       if (new URL(u).origin === origin) return r.continue()
@@ -253,6 +271,12 @@ async function inspect(
           `were refused here, load normally for the user, and are not bugs to fix:\n${blocked.lines().join('\n')}`,
       )
     }
+    // The other limit of this browser: its WebGL is software, and staging's has none (the design log, *check_app
+    // says whether WebGL drew*). Said only of a page that asked for a context; a canvas that refused one this
+    // browser can make is the page's own fault, and goes under errors.
+    const gl = webglReport(await page.evaluate(webglAsked).catch(() => undefined))
+    if (gl.line) lines.push(gl.line)
+    if (gl.error) logged.add(gl.error)
     if (direct.total) {
       lines.push(
         'DIRECT FETCH — the app read another site straight from the browser. Most sites refuse ' +
@@ -297,20 +321,122 @@ async function inspect(
 
     // Pixels last, and only when asked: the outline cannot see white-on-white, a covered
     // button or a clipped heading (the design log, *Browser pilot*: toBeVisible() passed on all
-    // of them). The picture goes to a separate call and only its words come back, so the
-    // loop's history stays text and its cached prefix stays cheap. The viewport, not the
-    // full page: a tall page is a tall image, and the question is about what was changed.
+    // of them). What answers the look says what follows `look:` — the line the picture goes
+    // at, for a builder that sees it, or a describer's words. Never the full page: a tall
+    // page is a tall image, and the builder can scroll with steps first. A target that
+    // matches nothing is said in the steps' words, and nothing is shot or answered.
     if (look) {
-      const answer = empty
-        ? 'nothing rendered, so there was nothing to look at'
-        : await look
-            .see(await page.screenshot({ type: 'jpeg', quality: 70 }), look.question)
-            .catch((e: Error) => `could not look (${e.message.split('\n')[0]})`)
-      lines.push(`look: ${look.question}\n${answer.trim()}`)
+      const shot = empty
+        ? { missed: 'nothing rendered, so there was nothing to look at' }
+        : await pictureOf(page, look).then(
+            (jpeg) => ({ jpeg }),
+            (e: Error) => ({ missed: `${e.message.split('\n')[0]}, so no picture was taken` }),
+          )
+      const answer =
+        'missed' in shot ? shot.missed : await look.see(shot.jpeg, look.question).catch((e: Error) => `could not look (${e.message.split('\n')[0]})`)
+      lines.push(`look${aimOf(look)}:${look.question ? ` ${look.question}` : ''}\n${answer.trim()}`)
     }
     return lines.join('\n')
   } finally {
     await context.close().catch(() => {})
+  }
+}
+
+/** How the report names a look's aim: ` at button "Greet" ×2`, ` at mobile, tablet, desktop`, or nothing for the viewport. */
+function aimOf(look: Look): string {
+  const at = [look.target && `${look.target}${look.zoom ? ` ×${look.zoom}` : ''}`, sizesOf(look).join(', ')].filter(Boolean)
+  return at.length ? ` at ${at.join(' on ')}` : ''
+}
+
+/** The viewports a look asked for, phone first, each once. */
+const sizesOf = (look: Look) => (Object.keys(VIEWPORTS) as Viewport[]).reverse().filter((v) => look.viewports?.includes(v))
+
+/** The look's picture: one shot, or one per viewport on one sheet. Rejects when its target matches nothing. */
+async function pictureOf(page: Page, look: Look): Promise<Uint8Array> {
+  const sizes = sizesOf(look)
+  if (!sizes.length) return (await shotOf(page, look.target)).jpeg
+  const panels: Panel[] = []
+  for (const v of sizes) {
+    await page.setViewportSize(VIEWPORTS[v])
+    // The layout reflows on the resize; what reacts to it (a media query read in a hook) renders a frame later.
+    await settle(page, 1000)
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+    const shot = await shotOf(page, look.target).catch((e: Error) => {
+      throw new Error(`${e.message.split('\n')[0]} at ${v}`)
+    })
+    panels.push({ ...shot, label: `${v} ${VIEWPORTS[v].width}×${VIEWPORTS[v].height}` })
+  }
+  return sheetOf(page.context(), panels, look.target && look.zoom ? look.zoom : 1)
+}
+
+/** One picture, its size in CSS pixels. */
+type Shot = { jpeg: Uint8Array; width: number; height: number }
+
+/** The viewport, or `target` alone with LOOK_MARGIN around it, inside the viewport, scrolled to first. */
+async function shotOf(page: Page, target?: string): Promise<Shot> {
+  const { width: vw, height: vh } = page.viewportSize() ?? VIEWPORTS.desktop
+  if (!target) return { jpeg: await page.screenshot({ type: 'jpeg', quality: 70 }), width: vw, height: vh }
+  const el = (await locate(page, target)).first()
+  await el.scrollIntoViewIfNeeded({ timeout: STEP_MS }).catch(() => {})
+  const box = await el.boundingBox()
+  if (!box || box.width < 1 || box.height < 1) throw new Error(`${target} is on the page but takes up no room`)
+  const x = Math.max(0, Math.floor(box.x - LOOK_MARGIN))
+  const y = Math.max(0, Math.floor(box.y - LOOK_MARGIN))
+  const width = Math.min(vw, Math.ceil(box.x + box.width + LOOK_MARGIN)) - x
+  const height = Math.min(vh, Math.ceil(box.y + box.height + LOOK_MARGIN)) - y
+  return { jpeg: await page.screenshot({ type: 'jpeg', quality: 70, clip: { x, y, width, height } }), width, height }
+}
+
+/** A shot on a sheet, under its label. */
+type Panel = Shot & { label: string }
+
+/**
+ * The widest a sheet is drawn, in device pixels: Anthropic scales any picture down to 1568 on its long side, so
+ * a wider one would cost the bytes and show no more.
+ */
+const SHEET_MAX = 1568
+const SHEET_GAP = 16
+/** The label's line above each panel, and the space under it, in CSS pixels. */
+const SHEET_LABEL = 28
+
+/**
+ * Where everything goes on a sheet of `sizes` (CSS pixels), at `scale` device pixels each: the panels side by
+ * side, top-aligned, each under its label, all shrunk alike to fit SHEET_MAX. The sheet's own size in CSS pixels.
+ * Exported for the check, which reads the labels off the picture where this puts them.
+ */
+export function sheetLayout(sizes: readonly { width: number; height: number }[], scale = 1) {
+  const room = SHEET_MAX / scale - SHEET_GAP * (sizes.length + 1)
+  const shrink = Math.min(1, room / sizes.reduce((w, s) => w + s.width, 0))
+  let x = SHEET_GAP
+  const panels = sizes.map((s) => {
+    const panel = { x, y: SHEET_GAP + SHEET_LABEL, width: Math.floor(s.width * shrink), height: Math.floor(s.height * shrink), label: { x, y: SHEET_GAP, height: SHEET_LABEL } }
+    x += panel.width + SHEET_GAP
+    return panel
+  })
+  return { width: x, height: SHEET_GAP * 2 + SHEET_LABEL + Math.max(...panels.map((p) => p.height)), panels }
+}
+
+/** The panels on one sheet, in a page of their own in the look's context (same scale, no network). */
+async function sheetOf(context: BrowserContext, panels: Panel[], scale: number): Promise<Uint8Array> {
+  const at = sheetLayout(panels, scale)
+  const page = await context.newPage()
+  try {
+    await page.setViewportSize({ width: at.width, height: at.height })
+    const parts = panels.map((p, i) => {
+      const box = at.panels[i]!
+      const src = `data:image/jpeg;base64,${Buffer.from(p.jpeg).toString('base64')}`
+      return (
+        `<div style="position:absolute;left:${box.label.x}px;top:${box.label.y}px;height:${box.label.height}px">${p.label}</div>` +
+        `<img src="${src}" style="position:absolute;left:${box.x}px;top:${box.y}px;width:${box.width}px;height:${box.height}px">`
+      )
+    })
+    await page.setContent(
+      `<body style="margin:0;background:#d4d4d8;color:#18181b;font:600 14px/20px system-ui,sans-serif">${parts.join('')}</body>`,
+    )
+    await page.waitForFunction(() => [...document.images].every((i) => i.complete), undefined, { timeout: STEP_MS })
+    return await page.screenshot({ type: 'jpeg', quality: 70 })
+  } finally {
+    await page.close().catch(() => {})
   }
 }
 
@@ -355,22 +481,31 @@ export function targetOf(target: string): { role?: string; name: string } {
  * `role "name"` is a role locator; if nothing has that role and name it falls back to the
  * name as visible text — a paragraph's outline line is its text, but a paragraph has no
  * accessible name, so getByRole('paragraph', {name}) matches nothing (the design log, *Browser
- * pilot*). Waits for either to appear: a snapshot does not auto-wait and neither should
- * the model have to.
+ * pilot*). A bare word is a role without a name, then a tag, then text. Waits for any of
+ * them to appear: a snapshot does not auto-wait and neither should the model have to.
  */
 async function locate(page: Page, target: string): Promise<Locator> {
   const { role: r, name } = targetOf(target)
-  const text = page.getByText(name, { exact: true })
-  const role = r && page.getByRole(r as Parameters<Page['getByRole']>[0], { name, exact: true })
+  type Role = Parameters<Page['getByRole']>[0]
+  // A bare word — `canvas`, `footer`, `navigation` — names what the outline gives no name: an element by its
+  // role, or by its tag (a <canvas> has no role at all). getByRole matches nothing for a word that is no role.
+  const bare = !r && /^[a-z][a-z0-9-]*$/.test(name)
+  const ways = [
+    ...(r ? [page.getByRole(r as Role, { name, exact: true })] : []),
+    ...(bare ? [page.getByRole(name as Role), page.locator(name)] : []),
+    page.getByText(name, { exact: true }),
+  ]
   // Playwright's own message here is "waitFor: Timeout 5000ms exceeded", which does not
   // say what was missing; the model needs the target back to correct it.
-  await (role ? role.or(text) : text)
+  await ways
+    .reduce((a, b) => a.or(b))
     .first()
     .waitFor({ timeout: STEP_MS })
     .catch(() => {
       throw new Error(`nothing on the page matches ${target} after ${STEP_MS / 1000}s`)
     })
-  return role && (await role.count()) ? role : text
+  for (const way of ways) if (await way.count()) return way
+  return ways.at(-1)!
 }
 
 /** Runs in the page. Returns a warning line, or '' when nothing sticks out. */
@@ -444,6 +579,73 @@ function narrow(): string {
     'Lay this screen out for the width: columns or a grid, with empty and first-run states inside ' +
     'that layout. Widening the text is not the fix.'
   )
+}
+
+/** What the page did with WebGL: the context it got (webgl2 over webgl), or the one it was refused. null: it never asked. */
+export type Webgl = { got: 'webgl2' | 'webgl' } | { refused: 'webgl2' | 'webgl'; browserCan: boolean } | null
+
+/**
+ * Runs in the page, before its own scripts (an init script). getContext, on canvases and offscreen ones, notes
+ * each WebGL context asked for and whether one came back; webglAsked() reads the note. The page's frames only:
+ * a worker's OffscreenCanvas is not seen. The context itself is the browser's, untouched, and its pixels are not
+ * read: the look judges the picture (the design log, *check_app says whether WebGL drew*).
+ */
+function watchWebgl(): void {
+  type GetContext = (this: object, type: unknown, attributes?: unknown) => unknown
+  const got = new Set<string>()
+  /** Each kind refused, with what it was asked with, for the probe below. */
+  const refused = new Map<string, unknown>()
+  const draw = HTMLCanvasElement.prototype.getContext as unknown as GetContext
+  for (const C of [globalThis.HTMLCanvasElement, globalThis.OffscreenCanvas]) {
+    if (!C) continue
+    const native = C.prototype.getContext as unknown as GetContext
+    ;(C.prototype as unknown as { getContext: GetContext }).getContext = function getContext(type, attributes) {
+      const context = native.apply(this, arguments as unknown as [unknown, unknown])
+      const kind = type === 'webgl2' ? 'webgl2' : type === 'webgl' || type === 'experimental-webgl' ? 'webgl' : ''
+      if (kind && context) got.add(kind)
+      else if (kind) refused.set(kind, attributes)
+      return context
+    }
+  }
+  Object.defineProperty(window, Symbol.for('apps-builder.webgl'), {
+    value: () => {
+      const best = got.has('webgl2') ? 'webgl2' : got.has('webgl') ? 'webgl' : undefined
+      if (best) return { got: best }
+      const kind = refused.has('webgl2') ? 'webgl2' : refused.has('webgl') ? 'webgl' : undefined
+      if (!kind) return null
+      // A new canvas asked the same way: refused there too, it is this browser; given one, it was the page's canvas.
+      const probe = draw.call(document.createElement('canvas'), kind, refused.get(kind)) as WebGLRenderingContext | null
+      probe?.getExtension('WEBGL_lose_context')?.loseContext()
+      return { refused: kind, browserCan: !!probe }
+    },
+  })
+}
+
+/** Runs in the page: what watchWebgl() noted. */
+function webglAsked(): Webgl {
+  const read = (window as unknown as Record<symbol, (() => Webgl) | undefined>)[Symbol.for('apps-builder.webgl')]
+  return read ? read() : null
+}
+
+/**
+ * What the report says of it. Nothing when the page never asked: every report is paid again as cached prefix.
+ * Refused by this browser, a heading of its own, the check's limit and not among the errors, as `blocked` is;
+ * refused by a canvas that already holds another kind of context, a bug in the app, so an error.
+ */
+export function webglReport(gl: Webgl | undefined): { line?: string; error?: string } {
+  if (!gl) return {}
+  if ('got' in gl) return { line: `${gl.got}: drawn (software renderer in the check: slow here, not for the person)` }
+  if (gl.browserCan) {
+    return {
+      error: `getContext('${gl.refused}') returned null, though this browser makes a ${gl.refused} context on a new canvas: that canvas already holds a context of another kind`,
+    }
+  }
+  return {
+    line:
+      `NO WEBGL IN THE CHECK: this check's browser could not create a ${gl.refused === 'webgl2' ? 'WebGL2' : 'WebGL'} context. ` +
+      "The person's browser can, so this is not a bug in the app. Do not write a fallback renderer to see it here: " +
+      'check the rest of the page and say the 3D view was not checked.',
+  }
 }
 
 /**

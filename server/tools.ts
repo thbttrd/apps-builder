@@ -7,7 +7,9 @@ import { join, relative } from 'node:path'
 import { tool } from 'ai'
 import { z } from 'zod'
 import { edit } from '../shared/diff'
+import { size } from '../shared/labels'
 import type { Gate } from '../shared/settings'
+import { ASSETS, type Asset, type CopyOptions, MAX_COPY, MAX_PUBLIC, assetOf, copyFile, dropAsset, isBinary } from './assets'
 import {
   type DesignGate,
   NO_DESIGN_PHASE,
@@ -24,7 +26,8 @@ import {
 import { DESIGN_ASK, QUESTION, designCard } from './design-card'
 import { SAVE_DESIGN_MD, SAVE_DESIGN_MD_ABOUT, themeOf } from './design-doc'
 import { checkDesign } from './design-check'
-import { type Seer, VIEWPORTS, checkApp } from './pilot'
+import { VIEWPORTS, checkApp } from './pilot'
+import { type Describer, lookFor } from './looks'
 import { CLOSE_PLAN, CLOSING, HELD, type Hold, PLAN, SPEC, askedPlan, gateOf } from './plan'
 import { type Build, type Likely, planCard } from './build'
 import { SERVICES, type Service } from './pod'
@@ -71,6 +74,21 @@ export function applyEdit(text: string, old_string: string, new_string: string):
   return { text: text.slice(0, at) + new_string + text.slice(at + old_string.length) }
 }
 
+/**
+ * check_app's `look` as a model may send it: an object, or a question as a string, as every look was before
+ * #114 and as a model reading one in its history may copy it — a string that is an object's JSON included
+ * (GLM sent `"{}"`). An empty string is no look, as it was.
+ */
+function questionOf(look: unknown): unknown {
+  if (typeof look !== 'string') return look
+  if (!look.trim()) return undefined
+  try {
+    const parsed: unknown = JSON.parse(look)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+  } catch {}
+  return { question: look }
+}
+
 /** Runs each call after the one before it, in the order they came, whether or not that one failed. */
 function queue() {
   let tail: Promise<unknown> = Promise.resolve()
@@ -86,8 +104,13 @@ type ToolsOf = {
   gate?: Gate
   /** The plan as saved, and whether its gate holds the build: update_plan moves both. */
   plan?: Hold
-  /** Answers check_app's `look`. */
-  see?: Seer
+  /** Answers check_app's `look` with a describer's words, for a model that cannot read images. */
+  see?: Describer
+  /**
+   * The turn's model reads images (the catalog's input_modalities): a look's screenshot goes to it, in the
+   * look's result (looks.ts), and check_app's `look` says so and needs no question.
+   */
+  sees?: boolean
   /** Every path the turn wrote or deleted, relative to the project: its commit takes these. */
   own?: Set<string>
   /** Told when a slow tool starts, for the activity line (activity.ts). */
@@ -99,6 +122,8 @@ type ToolsOf = {
   build?: () => Build | null
   /** What a plan of so many steps will likely cost to build (estimate.ts), for its card; null when it cannot say. */
   likely?: (steps: number) => Promise<Likely | null>
+  /** copy_file's fetch, for the tests only: their upstream is local (assets.ts). */
+  copy?: CopyOptions
 }
 
 /** Exported for the test suite, which runs them under the real streamText with a mock model. */
@@ -109,12 +134,14 @@ export function tools(
     gate = 'step',
     plan = { was: null, held: false },
     see = async () => '',
+    sees = false,
     own = new Set<string>(),
     runs = () => {},
     design = gateFor('off'),
     built = true,
     build = () => null,
     likely = async () => null,
+    copy = {},
   }: ToolsOf = {},
 ) {
   // The artefacts are saved one after another, in the order the calls came: the SDK runs a
@@ -199,8 +226,12 @@ export function tools(
         change(async () => {
           // The design examples and DESIGN.md are the files under .apps-builder/ it may read: the
           // design phase's notes point the build at them (design.ts).
-          const f = Bun.file(/^\.apps-builder\/(designs\/[ABC]\.html|DESIGN\.md)$/.test(path) ? join(dir, path) : sourcePath(dir, path))
-          return (await f.exists()) ? await f.text() : `no such file: ${path}`
+          const full = /^\.apps-builder\/(designs\/[ABC]\.html|DESIGN\.md)$/.test(path) ? join(dir, path) : sourcePath(dir, path)
+          const f = Bun.file(full)
+          if (!(await f.exists())) return `no such file: ${path}`
+          // A model, a texture: its bytes as text would fill the context and say nothing.
+          if (await isBinary(full)) return binaryNote(path, f.type, f.size, await assetOf(dir, relative(dir, full)))
+          return await f.text()
         }),
     }),
     write_file: tool({
@@ -238,6 +269,7 @@ export function tools(
           const full = sourcePath(dir, path)
           const file = Bun.file(full)
           if (!(await file.exists())) return `Not written: there is no ${path}. Create it with write_file.`
+          if (await isBinary(full)) return `Not written: ${path} is a binary file, which edit_file would corrupt. Bring in another with copy_file.`
           const was = await file.text()
           const out = applyEdit(was, old_string, new_string)
           if ('error' in out) return `Not written, nothing changed in ${path}: ${out.error}.`
@@ -255,21 +287,58 @@ export function tools(
           if (refused) return refused
           await rm(full, { force: true })
           own.add(relative(dir, full))
-          return `deleted ${path}`
+          // A file brought in takes its line in ASSETS.md with it.
+          if (!(await dropAsset(dir, relative(dir, full)))) return `deleted ${path}`
+          own.add(ASSETS)
+          return `deleted ${path}, and its line in ${ASSETS}`
         }),
     }),
+    // Real assets (#115): the write tools take text, and the relay gives the app 5 MB at runtime. The
+    // fetch is the relay's, with its guard; assets.ts has the rules and ASSETS.md.
+    copy_file: tool({
+      description:
+        'Copy a file from a public https address into the project, under public/: a 3D model (glTF, GLB), a ' +
+        'texture, an HDRI, a font, a sound, an image. Binary files are fine. The app loads public/models/chair.glb ' +
+        `at /models/chair.glb. Up to ${size(MAX_COPY)} a file and ${size(MAX_PUBLIC)} for all of public/. Name the ` +
+        'licence the source states for the file and the page it comes from: both are recorded in ASSETS.md. ' +
+        'Refused: pages and scripts (html, svg, xml, js), and a file whose licence you do not know. It does not ' +
+        'unpack archives or convert formats.',
+      inputSchema: z.object({
+        url: z.string().describe("the file's own https address, not a page about it"),
+        path: z.string().describe('where it goes, under public/: public/models/chair.glb'),
+        licence: z.string().describe('the licence the source states for this file: CC0, CC-BY 4.0…'),
+        source: z.string().describe('the page the file comes from, where that licence is stated'),
+      }),
+      execute: async (input, { messages }) => {
+        const no = blocked(messages, 'Not written')
+        if (no) return no
+        runs('copy_file', input)
+        const out = await copyFile(dir, input, copy, change)
+        if ('refused' in out) return out.refused
+        own.add(out.path)
+        own.add(ASSETS)
+        return out.copied
+      },
+    }),
+    // The look as the model can use it: a model that reads images is sent the screenshot and asks
+    // nothing unless it wants to; one that cannot asks a describer a question, as before. Either aims
+    // it. Both are stable for a project's model, so the cached prefix changes only with the model, as
+    // it does anyway.
     check_app: tool({
       description:
         'Typecheck the project and load one route of the live preview in a headless browser, ' +
         'optionally at a phone or tablet size and after acting on the page. Returns type ' +
         'errors, compile errors, runtime errors, horizontal overflow, what each step did, and ' +
-        'an outline of what is on the page at the end.',
+        'an outline of what is on the page at the end' +
+        (sees
+          ? '; with look, a screenshot too — of the viewport, of one element, or of the page at several sizes — which you see yourself.'
+          : '; with look, another model answers a question about a screenshot — of the viewport, of one element, or of the page at several sizes.'),
       inputSchema: z.object({
         path: z.string().default('/').describe('route, e.g. "/" or "/counter"'),
         viewport: z
           .enum(Object.keys(VIEWPORTS) as [keyof typeof VIEWPORTS])
           .default('desktop')
-          .describe('desktop 1280px, tablet 820px, mobile 390px wide'),
+          .describe('desktop 1280px, tablet 820px, mobile 390px wide; look.viewports shows all three in one picture'),
         steps: z
           .array(
             z.object({
@@ -288,16 +357,44 @@ export function tools(
           .default([])
           .describe('done in order before the report; the first that fails stops the rest'),
         look: z
-          .string()
+          .preprocess(
+            questionOf,
+            z.object({
+              question: z
+                .string()
+                .optional()
+                .describe(
+                  sees
+                    ? 'what you mean to check, if anything, e.g. "Is the Greet button readable?" You see the whole picture either way'
+                    : 'a specific question, e.g. "Is the Greet button visible and readable against its background?"',
+                ),
+              target: z
+                .string()
+                .optional()
+                .describe('one element as the outline prints it, e.g. button "Greet", or a bare role or tag, e.g. canvas: shot alone, with a margin around it'),
+              zoom: z.number().int().min(2).max(3).optional().describe('2 or 3: the target at that many times the detail'),
+              viewports: z
+                .array(z.enum(Object.keys(VIEWPORTS) as [keyof typeof VIEWPORTS]))
+                .min(1)
+                .max(3)
+                .optional()
+                .describe(
+                  'the same page at each of these sizes, side by side in one picture, each labelled: all three for a layout, ' +
+                    'and after a change meant for one size, to see that the others did not move',
+                ),
+            })
+            .optional(),
+          )
           .optional()
           .describe(
-            'a question about how the page looks after the steps, answered from a screenshot of ' +
-              'the viewport — e.g. "Is the Greet button visible and readable?"',
+            sees
+              ? 'a screenshot after the steps, sent back to you with the report: {} for the viewport as it is'
+              : 'a screenshot after the steps, which another model looks at to answer your question',
           ),
       }),
       // The one tool slow enough to be seen running: a typecheck, a browser, and maybe a
-      // second model call to look. The others finish in milliseconds.
-      execute: async (input) => {
+      // describer's call to look. The others finish in milliseconds.
+      execute: async (input, { toolCallId }) => {
         runs('check_app', input)
         const { path, viewport, steps, look } = input
         // A stopped preview is started, as the Start button does. It used to be reported as
@@ -320,7 +417,9 @@ export function tools(
         const theme = (await readDesign(dir))?.doc?.approved
           ? themeOf(await Bun.file(join(dir, 'src/app.css')).text().catch(() => ''))
           : undefined
-        const checked = await checkApp(dir, address?.vite, path, viewport, steps, look ? { question: look, see } : undefined, theme)
+        // A look is the call's: its picture is kept under the call's id, and named in its result.
+        const looking = look && { ...look, question: look.question || undefined, see: lookFor(dir, toolCallId, sees, see) }
+        const checked = await checkApp(dir, address?.vite, path, viewport, steps, looking, theme)
         const report = why ? `${checked}\npreview start failed: ${why}` : checked
         const log = await serverLog(slug)
         return log === null ? report : `${report}\nserver log, last lines:\n${log || '(nothing yet)'}`
@@ -446,4 +545,13 @@ export function tools(
       execute: (input) => inCheckOrder(() => takeDoc(dir, design, input)),
     }),
   }
+}
+
+/** What read_file answers for a binary file: what it is and where it came from, not its bytes. */
+function binaryNote(path: string, type: string, bytes: number, asset: Asset | null): string {
+  const kind = type.split(';')[0] || 'application/octet-stream'
+  const from = asset
+    ? `From ${ASSETS}: ${asset.url}, page ${asset.page}, licence ${asset.licence}, sha256 ${asset.sha256}, brought in ${asset.date}.`
+    : `It has no line in ${ASSETS}.`
+  return `${path} is a binary file (${kind}, ${size(bytes)}): its bytes are not shown. ${from}`
 }

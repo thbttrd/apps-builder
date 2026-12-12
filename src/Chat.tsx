@@ -13,7 +13,8 @@ import LowCredit from './LowCredit'
 import Note from './Note'
 import { type Pin, hold, repin, settle } from './pin'
 import Thinking from './Thinking'
-import { ToolRow, WriteRow } from './ToolRow'
+import { LookRow, ToolRow, WriteRow } from './ToolRow'
+import { looked, opensDiff } from './turns'
 
 export default function Chat({
   project,
@@ -185,9 +186,12 @@ export default function Chat({
                     <ul key={k} className="rounded-xl border border-current/10 px-3 py-2 space-y-1">
                       {s.tools.map((tool) => (
                         <li key={tool.id}>
-                          {/* Once written, a write or an edit opens on what it changed. */}
-                          {tool.done && tool.detail && (tool.name === 'write_file' || tool.name === 'edit_file') ? (
+                          {/* Once written, a write or an edit opens on what it changed; a refused one changed nothing. */}
+                          {opensDiff(tool) ? (
                             <WriteRow slug={slug} tool={tool} settle={newest ? following : settleChat} />
+                          ) : tool.done && looked(tool) ? (
+                            /* And a look, on the screenshot it took. */
+                            <LookRow slug={slug} tool={tool} settle={newest ? following : settleChat} />
                           ) : (
                             <ToolRow tool={tool} />
                           )}

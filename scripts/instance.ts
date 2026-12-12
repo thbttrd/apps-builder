@@ -1,16 +1,21 @@
 /**
  * An issue's instance on dc0 (the design log, *An issue in development is served at its own address*): apps-builder
  * served from the issue's worktree, live, with ports, a projects directory, a preview image and pods of its own,
- * reached through the gateway (scripts/gateway.ts) at `https://is-<N>.ab-dev.example.net`.
+ * reached through the gateway (scripts/gateway.ts) at `https://is-<N>.ab-dev.example.net`, behind the SSO.
  *
- *   bun run instance up 131      ~/Codes/worktrees/apps-builder-is-131 served; its address printed
- *   bun run instance down 131    its unit stopped, its pods, projects and .env gone
+ *   bun run instance up 131      ~/Codes/worktrees/apps-builder-is-131 served and published; its address printed
+ *   bun run instance down 131    its unit stopped, its pods, projects, .env and its resource at the edge gone
  *   bun run instance list        what is up, and what is half there
  *
  * main's: run from ~/Codes/apps-builder. It reads dev's .env and projects and changes neither, nor dev's unit.
  * No secret is printed or put on a command line: the .env is written from here, and the check through the
- * gateway sends the origin header from here. Until the edge publishes the subtree (thbttrd/homelab-infra#95,
- * then contract 4), the address answers on dc0's loopback only, through the gateway.
+ * gateway sends the origin header from here.
+ *
+ * The address is public through one the SSO proxy resource per issue, `is-<N>.<subtree>`: SSO on, the gateway as its
+ * one target, the origin header. `up` makes or completes it and `down` deletes it, through the SSO proxy's Integration
+ * API on the edge host (infra02), where the API's key stays: each call is a script sent over ssh, the request's
+ * body on its stdin. Nothing else at the edge is written: DNS, the previews' router and the subtree's wildcard
+ * certificates exist once for every issue (thbttrd/homelab-infra#95), so a resource asks Let's Encrypt for nothing.
  */
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises'
@@ -46,10 +51,31 @@ export type Config = {
   say(line: string): void
   /** How long `up` waits for the instance to answer through the gateway. */
   waitMs: number
+  /** The edge's zone, a the SSO proxy domain, under which the subtree is: `example.net`, `domain2`. */
+  edgeZone: string
+  edgeDomainId: string
+  /** What an issue's resource leads to: the gateway, as the edge reaches it. */
+  gatewayAddress: string
+  /** One call to the SSO proxy's Integration API, made where its key is. The tests keep a the SSO proxy in memory. */
+  pangolin: the SSO proxy
+  /** True once issue N's address answers the SSO's redirect, under a valid certificate. */
+  published(issue: number): Promise<boolean>
+  /** How long `up` waits for that. */
+  publishWaitMs: number
 }
 
-/** Ports no instance takes: dev's, staging's defaults, the check suite's (#105 frees those) and the gateway's. */
-export const RESERVED = [5173, 8787, 8788, 8797, 8798, 8799, 8897, 8898]
+/**
+ * `__ORG__` in the path and `"__SITE__"` in the body are replaced where the call is made: the organisation and
+ * the site are the edge's to know. `message` is the SSO proxy's own word on a refusal; `data` is never printed, a
+ * resource's row carrying its header's value.
+ */
+export type the SSO proxy = (method: 'GET' | 'PUT' | 'POST' | 'DELETE', path: string, body?: unknown) => Promise<{ status: number; data?: any; message?: string }>
+
+/**
+ * Ports no instance takes: dev's, staging's defaults and the gateway's. The check suite has none to keep
+ * clear of since #105: each run picks two free ones, which Linux hands out above every instance's.
+ */
+export const RESERVED = [5173, 8787, 8788, 8797, 8798, 8799]
 /** Below Linux's ephemeral range (32768-60999), where every preview's free ports are picked. */
 const FIRST_PORT = 20000
 const LAST_PORT = 29999
@@ -85,6 +111,82 @@ export const addressOf = (cfg: Config, n: number) => `https://is-${n}.${cfg.doma
 export function issueNumber(arg: string | undefined): number {
   if (!arg || !/^[1-9][0-9]{0,5}$/.test(arg)) throw new Error(`an issue's number, as 131: not "${arg ?? ''}"`)
   return Number(arg)
+}
+
+/** The header the gateway checks first (server/origin.ts), as a resource sends it. */
+const ORIGIN_HEADER = 'X-Ab-Origin'
+
+/** `is-131.ab-dev.example.net` gives 131; any other name, nothing. */
+function issueOfName(cfg: Config, name: string): number | undefined {
+  const m = name.endsWith(`.${cfg.domain}`) && name.slice(0, -cfg.domain.length - 1).match(/^is-([1-9][0-9]{0,5})$/)
+  return m ? Number(m[1]) : undefined
+}
+
+/** Refuses, before the SSO proxy is called, any name that is not an issue's under the subtree. */
+function mustBeIssueName(cfg: Config, name: string): void {
+  if (issueOfName(cfg, name) === undefined || !cfg.domain.endsWith(`.${cfg.edgeZone}`))
+    throw new Error(`"${name}" is not an issue's address (is-<number>.${cfg.domain}): nothing was asked of the edge`)
+}
+
+/** A call that must succeed; on a refusal, the SSO proxy's message only: a body can echo a header's value. */
+async function edge(cfg: Config, method: Parameters<the SSO proxy>[0], path: string, body?: unknown): Promise<any> {
+  const res = await cfg.pangolin(method, path, body)
+  if (res.status < 200 || res.status > 299) throw new Error(`the SSO proxy answered ${res.status} to ${method} ${path}: ${res.message || 'no message'}`)
+  return res.data
+}
+
+/** Every resource of the organisation: its id by its full name. */
+async function resources(cfg: Config): Promise<Map<string, number>> {
+  const data = await edge(cfg, 'GET', '/v1/org/__ORG__/resources?pageSize=500')
+  return new Map((data?.resources ?? []).map((r: { fullDomain: string; resourceId: number }) => [r.fullDomain, r.resourceId]))
+}
+
+/** A resource's headers as its row has them: a list, or that list as JSON text. */
+function headersOf(row: { headers?: unknown }): { name: string; value: string }[] {
+  const h = typeof row.headers === 'string' ? JSON.parse(row.headers || 'null') : row.headers
+  return Array.isArray(h) ? h : []
+}
+
+/**
+ * The issue's resource, made or completed: SSO on, the gateway as its one target, the origin header and no
+ * other. Only what is missing is written, so a second call writes nothing. Says what it did.
+ */
+export async function publish(cfg: Config, name: string, originSecret: string): Promise<string> {
+  mustBeIssueName(cfg, name)
+  const did: string[] = []
+  let id = (await resources(cfg)).get(name)
+  if (id === undefined) {
+    const sub = name.slice(0, -cfg.edgeZone.length - 1)
+    const made = await edge(cfg, 'PUT', '/v1/org/__ORG__/resource', { name: sub.split('.')[0], subdomain: sub, domainId: cfg.edgeDomainId, http: true, protocol: 'tcp' })
+    id = made?.resourceId
+    if (typeof id !== 'number') throw new Error(`the SSO proxy made a resource for ${name} and gave no id for it`)
+    did.push('made')
+  }
+  const [ip, port] = cfg.gatewayAddress.split(':')
+  const targets: { method: string; ip: string; port: number }[] = (await edge(cfg, 'GET', `/v1/resource/${id}/targets`))?.targets ?? []
+  const led = targets.map((t) => `${t.method}://${t.ip}:${t.port}`)
+  if (!led.length) {
+    await edge(cfg, 'PUT', `/v1/resource/${id}/target`, { ip, method: 'http', port: Number(port), enabled: true, siteId: '__SITE__' })
+    did.push('its target set')
+  } else if (led.length > 1 || led[0] !== `http://${cfg.gatewayAddress}`)
+    throw new Error(`resource ${id} (${name}) leads to ${led.join(' and ')}, not to the gateway alone (http://${cfg.gatewayAddress}): put that right in the SSO proxy`)
+  const row = await edge(cfg, 'GET', `/v1/resource/${id}`)
+  const headers = headersOf(row ?? {})
+  if (row?.sso !== true || headers.length !== 1 || headers[0]!.name !== ORIGIN_HEADER || headers[0]!.value !== originSecret) {
+    // This call replaces the whole list of headers, and its answer echoes it: nothing of it is read.
+    await edge(cfg, 'POST', `/v1/resource/${id}`, { sso: true, headers: [{ name: ORIGIN_HEADER, value: originSecret }] })
+    did.push('the SSO and the origin header set')
+  }
+  return `resource ${id}, ${did.length ? did.join(', ') : 'as it should be already'}`
+}
+
+/** The issue's resource deleted, and no other. False when there was none. */
+export async function unpublish(cfg: Config, name: string): Promise<boolean> {
+  mustBeIssueName(cfg, name)
+  const id = (await resources(cfg)).get(name)
+  if (id === undefined) return false
+  await edge(cfg, 'DELETE', `/v1/resource/${id}`)
+  return true
 }
 
 /** Runs a command that is no secret's and no test's to stand in for (cp, git). */
@@ -250,12 +352,36 @@ export async function up(n: number, cfg: Config): Promise<void> {
       throw new Error(`is-${n}: no answer through the gateway (127.0.0.1:${cfg.gatewayPort}) in ${Math.round(cfg.waitMs / 1000)} s. Its log: journalctl --user -u ${unit}`)
     await Bun.sleep(1000)
   }
-  say(`up at ${addressOf(cfg, n)}: on dc0's loopback through the gateway (:${cfg.gatewayPort}) until the edge publishes it`)
+  say(`answers on dc0 through the gateway (:${cfg.gatewayPort})`)
+
+  // The instance stays up whatever the edge says: it is the address that is missing then, and the command fails.
+  const name = `is-${n}.${cfg.domain}`
+  const notPublic = (why: string) => new Error(`is-${n}: up on dc0, but its address ${addressOf(cfg, n)} is not public: ${why}. The instance stays up; run up again once that is put right`)
+  try {
+    say(`at the edge: ${await publish(cfg, name, secret)}`)
+  } catch (e) {
+    throw notPublic((e as Error).message)
+  }
+  const until = Date.now() + cfg.publishWaitMs
+  while (!(await cfg.published(n))) {
+    if (Date.now() > until) throw notPublic(`its resource is there, but the address did not answer the SSO's redirect under a valid certificate in ${Math.round(cfg.publishWaitMs / 1000)} s`)
+    await Bun.sleep(1000)
+  }
+  say(`up at ${addressOf(cfg, n)}, behind the SSO`)
 }
 
 export async function down(n: number, cfg: Config): Promise<void> {
   const unit = unitOf(n)
   const say = (line: string) => cfg.say(`is-${n}: ${line}`)
+  // The address first, so that nobody is sent to an instance on its way out. An edge that cannot be asked does
+  // not keep the instance up: everything on dc0 goes, and the command fails at its end, naming what is left.
+  let left: string | undefined
+  try {
+    say((await unpublish(cfg, `is-${n}.${cfg.domain}`)) ? `its resource at the edge deleted: ${addressOf(cfg, n)} is no longer public` : 'no resource at the edge to delete')
+  } catch (e) {
+    left = (e as Error).message
+    say(`its resource at the edge could not be deleted (${left}): going on with what is on dc0`)
+  }
   // Quiet when it was never installed or never up: down works whatever is left.
   const stopped = await cfg.system(['systemctl', '--user', 'disable', '--now', unit])
   say(stopped.code === 0 ? `${unit} stopped and disabled` : `${unit}: nothing to stop (${stopped.out.trim().split('\n')[0]})`)
@@ -278,6 +404,7 @@ export async function down(n: number, cfg: Config): Promise<void> {
     await rm(envFile)
     say(`.env removed: ${envFile}`)
   }
+  if (left) throw new Error(`is-${n}: down on dc0, but its resource may still be at the edge: ${left}. Run down again once the edge answers`)
   say('down')
 }
 
@@ -298,7 +425,14 @@ export async function list(cfg: Config): Promise<void> {
     const m = d.match(/^is-(\d+)$/)
     if (m) projects.add(Number(m[1]))
   }
-  const issues = [...new Set([...units.keys(), ...trees, ...projects])].sort((a, b) => a - b)
+  // The issues that have a resource at the edge, or undefined when the edge cannot be asked.
+  let published: Set<number> | undefined
+  try {
+    published = new Set([...(await resources(cfg)).keys()].map((name) => issueOfName(cfg, name)).filter((i) => i !== undefined))
+  } catch (e) {
+    cfg.say(`the edge could not be asked which addresses are public: ${(e as Error).message}`)
+  }
+  const issues = [...new Set([...units.keys(), ...trees, ...projects, ...(published ?? [])])].sort((a, b) => a - b)
   if (!issues.length) return cfg.say('no instance is up')
   for (const n of issues) {
     const state = units.get(n) ?? 'inactive'
@@ -310,6 +444,8 @@ export async function list(cfg: Config): Promise<void> {
       up && !projects.has(n) && 'a unit with no projects',
       !up && projects.has(n) && `projects with no unit running (${projectsOf(cfg, n)})`,
       !up && trees.has(n) && `a .env with no unit running (${join(tree, '.env')})`,
+      up && published && !published.has(n) && 'an instance with no resource at the edge: its address is not public',
+      !up && published?.has(n) && 'a resource at the edge with no instance',
     ].filter(Boolean)
     const since = up ? (await cfg.system(['systemctl', '--user', 'show', unitOf(n), '-p', 'ActiveEnterTimestamp', '--value'])).out.trim() : ''
     const branch = hasTree ? await branchOf(tree) : 'no worktree'
@@ -354,6 +490,54 @@ export function dc0(): Config {
     },
     say: (line) => console.log(line),
     waitMs: 120_000,
+    edgeZone: 'example.net',
+    edgeDomainId: 'domain2',
+    gatewayAddress: `${Bun.env.AB_GATEWAY_ADDRESS ?? '192.168.100.70'}:${gatewayPort}`,
+    pangolin: overSsh(Bun.env.AB_EDGE_HOST ?? 'infra02'),
+    async published(issue) {
+      // fetch refuses a certificate that is not valid for the name: only the SSO's own redirect counts.
+      const r = await fetch(`https://is-${issue}.${domain}/`, { redirect: 'manual', signal: AbortSignal.timeout(10_000) }).catch(() => undefined)
+      return !!r && [302, 307].includes(r.status) && (r.headers.get('location') ?? '').includes('/auth/resource/')
+    },
+    publishWaitMs: 90_000,
+  }
+}
+
+const sh = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`
+
+/**
+ * the SSO proxy's Integration API as the edge host reaches it: its key in that host's
+ * ~/Deployments/pangolin/.env, the API on the pangolin container's port 3003, in podman's network namespace.
+ * The script is one brace group, so bash has read all of it before sed starts: what follows it on stdin is the
+ * request's body. The key goes to curl through a file descriptor and never leaves that host; the body, which
+ * may carry the origin header's value, is on no command line, here or there.
+ */
+export function overSsh(host: string): the SSO proxy {
+  return async (method, path, body) => {
+    const script = `{
+set -euo pipefail
+M=${sh(method)} P=${sh(path)}
+source ~/Deployments/pangolin/.env
+PIP=$(podman inspect pangolin --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+sed "s/\\"__SITE__\\"/$PANGOLIN_SITE_ID/" | podman unshare --rootless-netns curl -sS -m 20 -w '\\n%{http_code}' -X "$M" \\
+  -H @<(printf 'Authorization: Bearer %s\\n' "$PANGOLIN_API_KEY") -H 'Content-Type: application/json' \\
+  --data-binary @- "http://$PIP:3003\${P//__ORG__/$PANGOLIN_ORG_ID}"
+}
+`
+    const p = Bun.spawn(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', host, 'bash -s'], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
+    p.stdin.write(script + (body === undefined ? '' : JSON.stringify(body)))
+    p.stdin.end()
+    const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()])
+    const code = await p.exited
+    const cut = out.lastIndexOf('\n')
+    const status = Number(out.slice(cut + 1))
+    // ssh's and curl's own words (no route, a refused login, a timeout): they carry no body.
+    if (code !== 0 || !Number.isInteger(status) || status < 100) throw new Error(`the edge (${host}) could not be asked: ${err.trim().split('\n').at(-1) || `ssh ended with ${code}`}`)
+    let answer: { data?: unknown; message?: string } = {}
+    try {
+      answer = JSON.parse(out.slice(0, cut))
+    } catch {}
+    return { status, data: answer.data, message: typeof answer.message === 'string' ? answer.message : undefined }
   }
 }
 

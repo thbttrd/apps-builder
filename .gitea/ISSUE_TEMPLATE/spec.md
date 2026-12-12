@@ -52,8 +52,11 @@ Copy the block below for each one.
   - **Automated:** …
     <!-- Each check to add, as the sentence it asserts, and its file: `test/<name>.test.ts` when it
     needs no server, a step of `scripts/check-preview.ts` when it needs a real pod or a browser. -->
-  - **By hand on dev:** …
-    <!-- Numbered steps at https://apps-builder.dev.example.net, and what must be seen after each.
+  - **By hand:** …
+    <!-- Numbered steps at the issue's own address, https://is-<N>.ab-dev.example.net (its worktree,
+    live, while it is in development: the private to-do list), run before the merge, and what must be seen
+    after each. A step that must be seen on `main` after the merge names dev,
+    https://apps-builder.dev.example.net, and says so.
     "None: contract N's steps cover it" when this one has nothing a person can reach yet. -->
   - **Paid run:** none
     <!-- Or: the model, the message sent, what to read in the trace, and the ceiling in dollars. -->

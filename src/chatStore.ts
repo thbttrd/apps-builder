@@ -53,6 +53,9 @@ export type State = {
   /** The file the newest finished write_file or edit_file named, as the model wrote its path: a
    *  new object each time, so the code pane follows the agent into it (Files). */
   wrote: { path: string } | null
+  /** Bumped once per settled check_app, which starts a stopped preview (server/tools.ts): the
+   *  workspace learns of a start from the listing, and asks for it again on this (#87). */
+  checked: number
   /** Only while this tab is attached to a turn. */
   activity: Live | null
   /**
@@ -77,6 +80,7 @@ const EMPTY: State = {
   attached: false,
   writes: 0,
   wrote: null,
+  checked: 0,
   activity: null,
   heard: 0,
 }
@@ -253,13 +257,16 @@ function apply(slug: string, e: Event, answering: boolean): void {
     // Upsert by id: the row is created when the tool is announced and gains its
     // path once the arguments finish streaming.
     patchLast(slug, (t) => fold(t, e))
-    // Only a settled write, edit, delete or artefact save moved the filesystem. Announcing a
+    // Only a settled write, edit, delete, copy or artefact save moved the filesystem. Announcing a
     // tool did not, calling one did not — measured at 13.8s early — and read_file
-    // never does, so the panes would refetch for nothing on all three.
-    if (e.done && (e.name === 'write_file' || e.name === 'edit_file' || e.name === 'delete_file' || e.name === 'save_spec' || e.name === 'update_plan' || e.name === 'save_design_md')) {
+    // never does, so the panes would refetch for nothing on all three. Nor did a write that
+    // was refused, and the code pane does not follow the agent into the file it named.
+    if (e.done && !e.refused && (e.name === 'write_file' || e.name === 'edit_file' || e.name === 'delete_file' || e.name === 'copy_file' || e.name === 'save_spec' || e.name === 'update_plan' || e.name === 'save_design_md')) {
       const into = (e.name === 'write_file' || e.name === 'edit_file') && e.path
       update(slug, (s) => ({ writes: s.writes + 1, ...(into && { wrote: { path: into } }) }))
     }
+    // Settled, whatever its report says: the start, when there is one, comes before the check.
+    if (e.done && e.name === 'check_app') update(slug, (s) => ({ checked: s.checked + 1 }))
   }
   else if (e.type === 'activity')
     update(slug, ({ activity: was }) => ({

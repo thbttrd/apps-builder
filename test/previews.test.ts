@@ -1,14 +1,16 @@
 /**
  * A preview's life in previews.ts, its pod faked: backend.ts is mocked (run hands back the fake pod's
  * address, remove records the name), and the fake pod is one Bun.serve answering the control port and
- * vite as the real ones do. Under test: Stop, the reaper that stops a preview nobody uses, and a start
- * moving a project to the template's dependencies (a real `bun install`, from bun's cache or the registry).
+ * vite as the real ones do. Under test: Stop, the reaper that stops a preview nobody uses, check_app starting
+ * a stopped one, and a start moving a project to the template's dependencies (a real `bun install`, from
+ * bun's cache or the registry).
  * mock.module holds for the whole `bun test` process: no other test file starts or stops a preview.
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, mock, test } from 'bun:test'
 import { TMP } from './fixtures'
+import { chromePath } from '../server/shots'
 import type { Project } from '../server/previews'
 import type { Trashed } from '../server/trash'
 
@@ -54,6 +56,7 @@ const { COMMIT, checkpoint, noteOutsideEdits } = await import('../server/git')
 const { websocket } = await import('../server/dispatch')
 const { app } = await import('../server/routes')
 const { claimed } = await import('../server/agent')
+const { tools } = await import('../server/tools')
 
 /** A project as far as a start needs one: a package.json, and the template's lockfile. */
 async function started(slug: string): Promise<string> {
@@ -116,6 +119,24 @@ test('an open HMR socket keeps it: a tab or a gallery card shows it', async () =
   await reapIdle(never, 30)
   expect(await runs(slug)).toBe(false)
 })
+
+test('check_app starts a stopped preview, as the Start button does, and its browser half looks at that one', async () => {
+  // Stopped: a project that has never been started, as a dev restart leaves every one.
+  const slug = 'checked-stopped'
+  const dir = join(TMP, slug)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'package.json'), '{}')
+  copyFileSync(join(import.meta.dir, '..', 'template', 'bun.lock'), join(dir, 'bun.lock'))
+  expect(await runs(slug)).toBe(false)
+  const report = String(await tools(slug, dir).check_app.execute!({ path: '/', viewport: 'desktop', steps: [] }, { toolCallId: 'c', messages: [] } as never))
+  expect(await runs(slug)).toBe(true)
+  // Neither checkApp's sentence for a preview it was given no address of, nor the tool's for a start that failed.
+  expect(report).not.toContain('not running, and it could not be started')
+  expect(report).not.toContain('preview start failed')
+  // The page it read is the started pod's: `preview: <its address>/ at desktop …`. Without a chromium, the
+  // browser half says it could not check, and that is all this box can show.
+  if (chromePath()) expect(report).toContain(`preview: ${address}/ at desktop`)
+}, 60_000)
 
 test("a delete whose database volume can't be removed keeps the project: nothing points at a lost volume", async () => {
   const slug = await started('keeps-its-data')
@@ -240,14 +261,16 @@ test("a removal whose volume can't be removed leaves the project in the trash", 
 const TEMPLATE = join(import.meta.dir, '..', 'template')
 /** The template's package.json and bun.lock from 2026-09-19 to v0.27.1: what every project made then carries. */
 const OLD = join(import.meta.dir, 'fixtures', 'template-2026-09-19')
+/** The template from 2026-11-26 until three.js came in (#115): the lock every project on dev was on then. */
+const BEFORE_THREE = join(import.meta.dir, 'fixtures', 'template-2026-11-26')
 const git = (dir: string, ...a: string[]) => Bun.spawnSync(['git', ...a], { cwd: dir }).stdout.toString().trim()
 
-/** A project made from the old template, its node_modules installed from the old lock, as createProject left it. */
-async function oldProject(slug: string, manifest = readFileSync(join(OLD, 'package.json'), 'utf8')): Promise<string> {
+/** A project made from an older template (`from`), as createProject left it. */
+async function oldProject(slug: string, manifest?: string, from = OLD): Promise<string> {
   const dir = join(TMP, slug)
   mkdirSync(join(dir, 'src'), { recursive: true })
-  writeFileSync(join(dir, 'package.json'), manifest)
-  copyFileSync(join(OLD, 'bun.lock'), join(dir, 'bun.lock'))
+  writeFileSync(join(dir, 'package.json'), manifest ?? readFileSync(join(from, 'package.json'), 'utf8'))
+  copyFileSync(join(from, 'bun.lock'), join(dir, 'bun.lock'))
   copyFileSync(join(TEMPLATE, '.gitignore'), join(dir, '.gitignore'))
   writeFileSync(join(dir, 'src', 'Home.tsx'), 'export default () => <h1>the app</h1>\n')
   Bun.spawnSync(['git', 'init', '-q'], { cwd: dir })
@@ -284,6 +307,41 @@ test("a start moves a project made from an older template to the template's depe
   await app.request('/api/projects/old-template/stop', { method: 'POST' })
   expect((await startPreview('old-template', false)).running).toBe(true)
   expect(git(dir, 'log', '--format=%s').split('\n').filter((s) => s.startsWith('template: '))).toHaveLength(1)
+}, 120_000)
+
+test('a project on the lock before three.js is moved to it, and tsc passes a file importing three and three/addons/controls/OrbitControls.js', async () => {
+  const dir = await oldProject('before-three', undefined, BEFORE_THREE)
+  copyFileSync(join(TEMPLATE, 'tsconfig.json'), join(dir, 'tsconfig.json'))
+  expect(Bun.spawnSync([process.execPath, 'install', '--frozen-lockfile'], { cwd: dir }).exitCode).toBe(0)
+  // A scene as the builder writes one: three itself, and an addon by its path under three/addons/.
+  writeFileSync(
+    join(dir, 'src', 'Scene.ts'),
+    "import * as THREE from 'three'\n" +
+      "import { OrbitControls } from 'three/addons/controls/OrbitControls.js'\n" +
+      'export function mount(canvas: HTMLCanvasElement): () => void {\n' +
+      '  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true })\n' +
+      '  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100)\n' +
+      '  const controls = new OrbitControls(camera, canvas)\n' +
+      '  const distance: number = controls.maxDistance\n' +
+      '  camera.position.set(0, 0, Math.min(distance, 5))\n' +
+      '  return () => { controls.dispose(); renderer.dispose() }\n' +
+      '}\n',
+  )
+  // As check_app runs it (pilot.ts): the project's own tsc, from its node_modules.
+  const tsc = () => Bun.spawnSync(['node', join(dir, 'node_modules/typescript/bin/tsc'), '--noEmit', '--pretty', 'false'], { cwd: dir })
+  expect(tsc().stdout.toString()).toContain("Cannot find module 'three'")
+
+  expect((await startPreview('before-three', false)).running).toBe(true)
+
+  const template = JSON.parse(readFileSync(join(TEMPLATE, 'package.json'), 'utf8'))
+  expect(template.dependencies.three).toMatch(/^\d+\.\d+\.\d+$/)
+  expect(template.devDependencies['@types/three']).toMatch(/^\d+\.\d+\.\d+$/)
+  expect(readFileSync(join(dir, 'bun.lock'), 'utf8')).toBe(readFileSync(join(TEMPLATE, 'bun.lock'), 'utf8'))
+  expect(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).dependencies.three).toBe(template.dependencies.three)
+  expect(git(dir, 'log', '--format=%s')).toBe('template: dependencies updated\nscaffold')
+  const checked = tsc()
+  expect(checked.stdout.toString() + checked.stderr.toString()).toBe('')
+  expect(checked.exitCode).toBe(0)
 }, 120_000)
 
 test('a project that cannot be moved is refused, its two files as they were', async () => {

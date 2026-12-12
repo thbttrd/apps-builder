@@ -191,10 +191,22 @@ export default function Workspace({
   }, [wrote])
   const watching = useChat(slug, (s) => s.busy && !s.attached)
   useEffect(() => {
-    if (!watching || project.built) return
+    if (!watching || (project.built && project.running)) return
     const poll = setInterval(() => onChange(), 2000)
     return () => clearInterval(poll)
-  }, [watching, project.built])
+  }, [watching, project.built, project.running])
+
+  /*
+    A preview check_app started: the tool starts a stopped one, as Start does (server/tools.ts), and
+    the pane is told of a start by the listing, which was asked for after its own Start and at the
+    turn's end. Mid-build that end can be minutes away, under a "start preview" for an app already
+    running (#87). So, while the listing says stopped, it is asked for again as each check_app settles;
+    a turn only watched has no rows, and the poll above goes on while the preview is stopped.
+  */
+  const checked = useChat(slug, (s) => s.checked)
+  useEffect(() => {
+    if (checked && !project.running) onChange()
+  }, [checked])
 
   /** Actions, not modes: no well, or they would read as one more segmented group beside the
    *  form factors. In the bar from md, and beside `‹ chat` on a phone, where the bar has no

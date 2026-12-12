@@ -1,12 +1,18 @@
 /**
  * The chat as the client keeps it: a stored history rebuilt into turns, the store's own fetches
- * stubbed, the reasoning bubble's helpers, and the scroll pin that follows the bottom.
+ * stubbed, the reasoning bubble's helpers, the scroll pin that follows the bottom, and a refused
+ * write's row.
  */
 import { test } from 'bun:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import type { ChatEvent } from '../server/stream'
 import type { Thought } from '../server/activity'
+import { designFirst, gateFor } from '../server/design'
+import { CLOSING, HELD } from '../server/plan'
 import { forget, get, load, onSettled, send } from '../src/chatStore'
-import { type Reply, type StoredMessage, type Turn, fold, toTurns } from '../src/turns'
+import { ToolRow } from '../src/ToolRow'
+import { type Reply, type StoredMessage, type Tool, type Turn, fold, opensDiff, toTurns } from '../src/turns'
 import { opening, sizeOf } from '../src/thoughts'
 import { type Pin, hold, repin, settle } from '../src/pin'
 import { GLM_CHAT, check, folded, noteOf, textOf, thoughtsOf, toolsOf } from './fixtures'
@@ -364,5 +370,80 @@ test("an answer refused because another tab's turn runs: this tab watches that t
   } finally {
     globalThis.fetch = realFetch
     forget('elsewhere')
+  }
+})
+
+test('a held write folds into a row marked refused, with no diff to open', async () => {
+  // While the plan waits for the person, or the design comes first, or the message's money is
+  // spent, write_file, edit_file and delete_file answer "Not written…" and change nothing. Their
+  // rows read as writes all the same: the person read that a file had changed. The gate's own
+  // sentences here, so a refusal reworded where the person cannot see it still marks the row.
+  const gated = [HELD, CLOSING, designFirst('Not written', gateFor('approve'))]
+  const live = folded([
+    { type: 'tool', id: 'h', name: 'write_file' },
+    { type: 'tool', id: 'h', name: 'write_file', path: 'src/Late.tsx' },
+    // What relay() sends for a result that said no (stream.test.ts drives it).
+    { type: 'tool', id: 'h', name: 'write_file', path: 'src/Late.tsx', done: true, refused: true },
+    { type: 'tool', id: 'w', name: 'write_file', path: 'src/Home.tsx', done: true },
+  ])
+  const [held, wrote] = toolsOf(live)
+  check(
+    JSON.stringify(held) === JSON.stringify({ id: 'h', name: 'write_file', detail: 'src/Late.tsx', done: true, refused: true }) &&
+      !opensDiff(held!) && opensDiff(wrote!) && !wrote!.refused,
+    `live: the held write's row is marked refused and opens on no diff, the one beside it does -> ${JSON.stringify(toolsOf(live))}`,
+  )
+  // The same, from chat.json: the answers are stored in the `tool` message after the calls.
+  const call = (id: string, toolName: string, path: string) => ({ type: 'tool-call', toolCallId: id, toolName, input: { path } })
+  const result = (id: string, toolName: string, value: string, type = 'text') => ({ type: 'tool-result', toolCallId: id, toolName, output: { type, value } })
+  const reloaded = toTurns([
+    { role: 'user', content: 'a tip splitter' },
+    { role: 'assistant', content: [
+      call('a', 'write_file', 'src/A.tsx'), call('b', 'edit_file', 'src/B.tsx'), call('c', 'delete_file', 'src/C.tsx'),
+      call('d', 'edit_file', 'src/D.tsx'), call('e', 'write_file', 'node_modules/x.js'), call('f', 'write_file', 'src/F.tsx'),
+      call('g', 'check_app', '/'),
+    ] },
+    { role: 'tool', content: [
+      result('a', 'write_file', gated[0]!), result('b', 'edit_file', gated[1]!), result('c', 'delete_file', gated[2]!),
+      result('d', 'edit_file', 'Not written, nothing changed in src/D.tsx: old_string is not in the file.'),
+      result('e', 'write_file', 'Error: not a source file', 'error-text'),
+      result('f', 'write_file', 'wrote src/F.tsx (12 bytes)'),
+      result('g', 'check_app', 'Not running: the preview is stopped'),
+    ] },
+  ])
+  const rows = toolsOf(reloaded[1])
+  const marked = rows.filter((r) => r.refused).map((r) => r.id).join('')
+  check(
+    marked === 'abcde' && rows.filter(opensDiff).map((r) => r.id).join('') === 'f',
+    `reload: each write the gate held, an edit that could not be placed and a write that threw are marked refused; only the write that landed opens -> ${JSON.stringify(rows)}`,
+  )
+  // What the row says: the path, faded, and "refused" after it; a landed write's row says neither.
+  const said = (tool: Tool) => renderToStaticMarkup(createElement(ToolRow, { tool })).replace(/<[^>]*>/g, '')
+  check(
+    said(held!) === 'write file src/Late.tsx · refused' && said(wrote!) === 'write file src/Home.tsx',
+    `the row: the held write says refused after its path, the landed one does not -> ${said(held!)} / ${said(wrote!)}`,
+  )
+
+  // And a refused write moved nothing on disk: the panes do not refetch, the code pane does not follow.
+  const realFetch = globalThis.fetch
+  let out!: ReadableStreamDefaultController<Uint8Array>
+  const frame = (e: ChatEvent) => out.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(e)}\n\n`))
+  globalThis.fetch = (async () => new Response(new ReadableStream({ start: (c) => void (out = c) }))) as unknown as typeof fetch
+  try {
+    const turn = send('held-write', 'hi')
+    frame({ type: 'tool', id: 'h', name: 'write_file', path: 'src/Late.tsx', done: true, refused: true })
+    frame({ type: 'tool', id: 'w', name: 'write_file', path: 'src/Home.tsx', done: true })
+    const until = Date.now() + 5000
+    while (get('held-write').writes === 0 && Date.now() < until) await Bun.sleep(10)
+    const s = get('held-write')
+    check(
+      s.writes === 1 && s.wrote?.path === 'src/Home.tsx',
+      `the store: only the write that landed counts, and the code pane follows it -> writes ${s.writes}, wrote ${JSON.stringify(s.wrote)}`,
+    )
+    frame({ type: 'done', aborted: false, cost: 0, usd: 0, model: 'mock', usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 } })
+    out.close()
+    await turn
+  } finally {
+    globalThis.fetch = realFetch
+    forget('held-write')
   }
 })

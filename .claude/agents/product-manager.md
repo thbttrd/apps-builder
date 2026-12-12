@@ -78,7 +78,10 @@ stay out of the description). What makes a spec worth reviewing:
   `scripts/browser-smoke.ts` is where a screen is checked in a browser (both run by
   `bun run check`, about 6 min); `deploy/build-images.sh dev` when an image or
   `template/bun.lock` changes. Read the header of the file a check would go in: it says what
-  belongs there. Steps by hand are numbered, on dev, each with what must be seen; a contract
+  belongs there. Steps by hand are numbered, each with what must be seen, at the issue's own
+  address, `https://is-<N>.ab-dev.example.net` (N is the issue's number: its worktree, live, up
+  while it is in development), where they are run before the merge; a step that must be seen on
+  `main` after the merge names dev, `https://apps-builder.dev.example.net`, and says so. A contract
   with nothing a person can reach yet says "none: contract N's steps cover it". A paid run
   names its model, its message and a ceiling in dollars, or says "none".
 - **What it builds on** names the private design log entries by their headings and says which ones the

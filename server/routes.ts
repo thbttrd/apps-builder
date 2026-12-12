@@ -52,6 +52,8 @@ import {
   unpick,
 } from './design'
 import { CSP } from './design-check'
+import { lookPath } from './looks'
+import { type Asset, assetOf } from './assets'
 import { listTrash, putBack, removeForGood, trashProject, trashShot } from './trash'
 import { fileProject, newFolder, rejoin, renameFolder, ungroup } from './folders'
 import { GIT_SHA, STARTED_AT, versionInfo } from './version'
@@ -490,9 +492,30 @@ export type Tree = { files: string[] }
 /**
  * GET /file: a text file whole, with the token a save hands back (PUT /file refuses a stale one
  * with a 409) and, when the newest turn changed it, what it was before; a binary or too-big
- * file, only that it is one.
+ * file, only that it is one, with its ASSETS.md line when copy_file brought it in (`asset`) and
+ * `image` when GET /raw shows it.
  */
-export type FileBody = { path: string; size: number; binary?: true; content?: string; token?: string; was?: string }
+export type FileBody = {
+  path: string
+  size: number
+  binary?: true
+  asset?: Asset
+  image?: true
+  content?: string
+  token?: string
+  was?: string
+}
+
+/** The images the Code pane shows as images (GET /raw), by extension: raster ones, which run nothing. */
+const IMAGES: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+}
+const imageType = (path: string) => IMAGES[path.split('.').pop()?.toLowerCase() ?? '']
 /** PUT /file: the file as written, and the token the next save needs. */
 export type Written = { path: string; size: number; token: string }
 
@@ -507,15 +530,21 @@ app.get('/api/projects/:slug/file', async (c) => {
   // sourcePath refuses traversal and the four non-source directories together. What the
   // API serves and what the tree lists must be the same set, or the pane can open what
   // it cannot show — and the agent's tools now refuse exactly the same set.
-  const file = Bun.file(sourcePath(dir, path))
+  const full = sourcePath(dir, path)
+  const file = Bun.file(full)
   if (!(await file.exists())) throw new HttpError(404, `no such file: ${path}`)
-  if (file.size > MAX_VIEW_BYTES) return c.json({ path, size: file.size, binary: true } satisfies FileBody)
+  // Not text: its size, where it came from when copy_file brought it in, and whether it is an image to show.
+  const binary = async (): Promise<FileBody> => {
+    const asset = await assetOf(dir, relative(dir, full))
+    return { path, size: file.size, binary: true, ...(asset && { asset }), ...(imageType(path) && { image: true as const }) }
+  }
+  if (file.size > MAX_VIEW_BYTES) return c.json(await binary())
 
   const bytes = new Uint8Array(await file.arrayBuffer())
   // A NUL byte in the first 8KB is git's own binary test, and it is the cheap one.
   // Decoding a PNG as UTF-8 would fill the pane with replacement characters instead
   // of saying plainly that this is not text.
-  if (bytes.subarray(0, 8192).includes(0)) return c.json({ path, size: file.size, binary: true } satisfies FileBody)
+  if (bytes.subarray(0, 8192).includes(0)) return c.json(await binary())
   const content = new TextDecoder().decode(bytes)
   // What the newest turn found here before it changed the file, for the pane to colour the change.
   const was = (await turnBefores(dir))[relative(dir, sourcePath(dir, path))]
@@ -526,6 +555,28 @@ app.get('/api/projects/:slug/file', async (c) => {
     content,
     ...(typeof was === 'string' && was !== content && { was }),
   } satisfies FileBody)
+})
+
+/**
+ * GET /raw: an image file's bytes, for the Code pane to show it as the image. Raster images only, by
+ * extension, under their own type: nothing here runs, and a page or an SVG is never served as one.
+ */
+app.get('/api/projects/:slug/raw', async (c) => {
+  const dir = await requireProject(c.req.param('slug'))
+  const path = c.req.query('path')
+  if (!path) throw new HttpError(400, 'path is required')
+  const type = imageType(path)
+  if (!type) throw new HttpError(400, `not an image the code pane shows: ${path}`)
+  const file = Bun.file(sourcePath(dir, path))
+  if (!(await file.exists())) throw new HttpError(404, `no such file: ${path}`)
+  return new Response(file, {
+    headers: {
+      'content-type': type,
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': "sandbox; default-src 'none'",
+    },
+  })
 })
 
 /**
@@ -544,6 +595,19 @@ app.get('/api/projects/:slug/diffs/:id', async (c) => {
   const dir = await requireProject(c.req.param('slug'))
   return served(diffPath(dir, c.req.param('id')), 'no diff kept: it changed nothing, or it ran before diffs were kept', {
     'content-type': 'application/json',
+  })
+})
+
+/**
+ * The screenshot one check_app call looked at (looks.ts), for its row in the chat: what the builder saw, or
+ * what its describer did. A 404 says the row's words: kept outside the project's versions, a picture can be
+ * gone where the conversation that names it is not, and a look from before they were kept has none.
+ */
+app.get('/api/projects/:slug/looks/:id', async (c) => {
+  const dir = await requireProject(c.req.param('slug'))
+  return served(lookPath(dir, c.req.param('id')), 'screenshot no longer kept', {
+    'content-type': 'image/jpeg',
+    'cache-control': 'private, max-age=31536000, immutable',
   })
 })
 

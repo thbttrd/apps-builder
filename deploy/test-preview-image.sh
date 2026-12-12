@@ -9,7 +9,8 @@
 set -u
 IMAGE=${1:?usage: test-preview-image.sh <image> [--cluster]}
 MODE=${2:-podman}
-SRC=${AB_TEST_PROJECT:-$(cd "$(dirname "$0")/.." && pwd)/template}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SRC=${AB_TEST_PROJECT:-$ROOT/template}
 NAME=abtest-image
 NS=abtest-image
 
@@ -48,9 +49,11 @@ else
 fi
 
 # The source only (no node_modules, .git or .apps-builder) into /tmp/seed; the checks push it from there.
+# The template's package.json into /tmp/template: the versions the image's node_modules must have.
 sleep 1
-ex mkdir -p /tmp/seed 2>/dev/null || { echo "FAIL the container stopped before the push:"; tail_log 2>&1 | sed 's/^/  /'; exit 1; }
+ex mkdir -p /tmp/seed /tmp/template 2>/dev/null || { echo "FAIL the container stopped before the push:"; tail_log 2>&1 | sed 's/^/  /'; exit 1; }
 tar c -C "$SRC" --exclude=./node_modules --exclude=./.git --exclude=./.apps-builder . | ex tar x --no-same-owner -C /tmp/seed 2>/dev/null
+tar c -C "$ROOT/template" package.json | ex tar x --no-same-owner -C /tmp/template 2>/dev/null
 ex node - <<'EOF'
 const fs = require('node:fs')
 const base = 'http://127.0.0.1:5173'
@@ -64,6 +67,12 @@ const push = (files) => fetch('http://127.0.0.1:5174/_ab/push', {
 const tree = (d, rel = '') => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) =>
   e.isDirectory() ? tree(`${d}/${e.name}`, `${rel}${e.name}/`) : [[`${rel}${e.name}`, fs.readFileSync(`${d}/${e.name}`).toString('base64')]])
 ;(async () => {
+  // three.js and its types (#115): every project imports them from here, never installs them.
+  const template = JSON.parse(fs.readFileSync('/tmp/template/package.json', 'utf8'))
+  const version = (name) => { try { return JSON.parse(fs.readFileSync(`/ab/node_modules/${name}/package.json`, 'utf8')).version } catch { return 'none' } }
+  for (const [name, want] of [['three', template.dependencies?.three], ['@types/three', template.devDependencies?.['@types/three']]]) {
+    out(want !== undefined && version(name) === want, `/ab/node_modules/${name} is the template's ${want} -> ${version(name)}`)
+  }
   const seeded = await push(Object.fromEntries(tree('/tmp/seed')))
   out(seeded === 204, `the project pushed through the control port -> ${seeded}`)
   out((await fetch('http://127.0.0.1:5174/_ab/push', { method: 'POST', body: '{}' })).status === 401, 'a push without the token -> 401')

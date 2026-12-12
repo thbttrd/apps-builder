@@ -98,6 +98,24 @@ const WATCH = `(() => {
   }
 })()`
 
+/**
+ * For the describer's checks, after a reload, in place of STUB: OpenRouter's catalog with the house model
+ * as it is, text only (GLM-5.3), the house describer, which can see, a model that can see and is cheaper
+ * than the describer — the one Settings proposed when it proposed by price (2026-09-26) — and a model
+ * that cannot see. The house's two come from /api/house, so a new house default needs no edit here.
+ */
+const SIGHTED = `(() => {
+  const real = window.fetch.bind(window)
+  const entry = (id, prompt, image) => ({ id, context_length: 131072, pricing: { prompt, completion: prompt }, architecture: { input_modalities: image ? ['text', 'image'] : ['text'] }, supported_parameters: ['tools', 'temperature'], default_parameters: { temperature: 1 } })
+  window.fetch = async (input, init) => {
+    const url = String(input instanceof Request ? input.url : input)
+    if (!url.startsWith('https://openrouter.ai/')) return real(input, init)
+    const h = await (await real('/api/house')).json()
+    const data = [entry(h.defaultModel, '0.0000006', false), entry(h.defaultLookModel, '0.0000001', true), entry('check/cheapest-that-sees', '0.00000001', true), entry('check/text-only', '0.0000002', false)]
+    return new Response(JSON.stringify({ data }), { headers: { 'content-type': 'application/json' } })
+  }
+})()`
+
 /** A button's accessible name, near enough: its text without the parts hidden from it. */
 const NAMED = `((b) => { const c = b.cloneNode(true); c.querySelectorAll('[aria-hidden]').forEach((n) => n.remove()); return c.textContent.trim() })`
 /** What a button shows: its text without the screen-reader-only parts. */
@@ -538,6 +556,25 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
   // can reach it. A regression to the read-only editor leaves every one of them green.
   const editable = await read(`document.querySelector('.cm-content')?.getAttribute('contenteditable') ?? 'absent'`)
   check(editable === 'true', `browser: the editor is editable (contenteditable=${editable})`)
+
+  // Files copy_file brought in (check-preview copied a GLB and a PNG into public/): not text, so in place
+  // of the editor, the size and where each came from, as ASSETS.md has it, and the PNG as the image. Then
+  // Home.tsx again, the tab the checks after this expect.
+  const glbPane = `document.querySelector('[data-binary="public/models/triangle.glb"]')`
+  await read(byLabel('triangle.glb'))
+  await until(`!!${glbPane}`, 10_000)
+  const glbShown = await read(`${glbPane}?.textContent ?? ''`)
+  check(
+    /Not a text file, \d+ bytes/.test(glbShown) && glbShown.includes('/triangle.glb') && glbShown.includes('https://example.com/triangle') && glbShown.includes('CC0'),
+    `browser: the Code pane shows a binary file's size and source (${glbShown.slice(0, 160)})`,
+  )
+  const pngImg = `document.querySelector('[data-binary="public/images/swatch.png"] img')`
+  await read(byLabel('swatch.png'))
+  await until(`${pngImg}?.complete && ${pngImg}.naturalWidth > 0`, 10_000)
+  const pngShown = await read(`JSON.stringify([${pngImg}?.naturalWidth, ${pngImg}?.naturalHeight, ${pngImg}?.closest('[data-binary]').textContent.includes('CC0')])`)
+  check(pngShown === '[4,4,true]', `browser: and an image file as the image (${pngShown})`)
+  await read(byLabel('Home.tsx'))
+  await until(`(document.querySelector('.cm-content')?.textContent ?? '').includes('export default')`, 10_000)
 
   // The code pane's Changes view, on the project's newest version: check-preview's last commit, an
   // edit that made src/theirs/Theirs.tsx, one line. One file, so its section starts open. Then back
@@ -1063,6 +1100,9 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
     await read(stub)
     await read(`document.querySelector('li button[aria-label="open ${slug}"]').click()`)
     await until(`!!${message}`, 10_000)
+    // And its history in, EARLIER under both stubs: load() lays it over the chat once no turn runs, so a
+    // stubbed turn sent and ended before it landed, in a tenth of a second, was wiped (seen once, #87).
+    await until(`[...document.querySelectorAll('#ab-chat .space-y-5 > *')].some((e) => e.textContent.startsWith('earlier'))`, 10_000)
   }
   const send = async (text: string) => {
     await read(
@@ -1170,6 +1210,44 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
   await read('window.__finish()')
   await until(`!${running}`, 5000)
 
+  // ── a preview check_app started (#87) ───────────────────────────────────
+  // A built project whose preview is stopped — a dev restart stops them all — and a turn whose check_app
+  // starts it. The server's part, the start, is made here with the route's own function (startPreview, as
+  // the tool calls it) between the row's announce and its settling, as the server's would be; the pane's
+  // part is what is checked: the app in the frame as the row settles, the turn still running, no Start.
+  await Bun.spawn(['git', '-c', 'user.name=check', '-c', 'user.email=check@localhost', 'commit', '-qam', 'turn 1: the first build'], { cwd: dir }).exited
+  await api(`/api/projects/${slug}/stop`, { method: 'POST' })
+  const startButton = `[...document.querySelectorAll('#ab-preview button')].some((b) => b.textContent === 'start preview')`
+  await open(STUB)
+  await until(startButton, 5000)
+  const stoppedPane = await read(`JSON.stringify([${startButton}, ${framed}])`)
+  await send('check the page')
+  await say({ type: 'tool', id: 'check-87', name: 'check_app' })
+  const startedThere = (await api(`/api/projects/${slug}/start`, { method: 'POST' })).status
+  await say({ type: 'tool', id: 'check-87', name: 'check_app', path: '/', done: true })
+  await until(`${framed} && !${startButton}`, 5000)
+  const checkedPane = await read(`JSON.stringify([${framed}, ${startButton}, ${running}])`)
+  await end()
+  check(
+    stoppedPane === '[true,false]' && startedThere === 200 && checkedPane === '[true,false,true]',
+    `browser: a stopped preview that check_app starts is in the frame as its row settles, the turn still running, and Start is gone (stopped ${stoppedPane}, start ${startedThere}, settled ${checkedPane})`,
+  )
+  // The same turn only watched — the page reloaded mid-turn — has no rows: the listing is asked for while
+  // the preview is stopped, and the app comes in within a poll of the start, not at the turn's end.
+  await api(`/api/projects/${slug}/stop`, { method: 'POST' })
+  await open(WATCH)
+  await until(`${running} && ${startButton}`, 5000)
+  const watchedStopped = await read(`JSON.stringify([${startButton}, ${framed}])`)
+  const startedWatched = (await api(`/api/projects/${slug}/start`, { method: 'POST' })).status
+  await until(`${framed} && !${startButton}`, 8000)
+  const watchedPane = await read(`JSON.stringify([${framed}, ${startButton}, ${running}])`)
+  await read('window.__finish()')
+  await until(`!${running}`, 5000)
+  check(
+    watchedStopped === '[true,false]' && startedWatched === 200 && watchedPane === '[true,false,true]',
+    `browser: and in a turn only watched, the started preview is in the frame while the turn still runs (stopped ${watchedStopped}, start ${startedWatched}, then ${watchedPane})`,
+  )
+
   // ── a build its money stopped mid-plan (#112) ───────────────────────────
   // The turn ends on the builder's own words and the note that says where the plan got to, as
   // chat() ends one (closer): Go on under the note, the same line above the preview, and both go
@@ -1224,10 +1302,18 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
     ceilingsOffered === JSON.stringify(['Build it, up to $5', 'Build it, up to $10 (recommended)', 'Build it, up to $20', 'Build it, up to $50', 'Change the plan']),
     `browser: the plan card lists Build it up to $5, $10, $20, $50 and Change the plan (${ceilingsOffered})`,
   )
+  // Typed in the composer below the card and not sent: the card's Send answers the card only, and the
+  // composer keeps it. It used to be erased unsent (review of the harness stack, 2026-09-26).
+  const unsent = 'and a dark mode, later'
+  await read(
+    `Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(${message}, ${JSON.stringify(unsent)}); ${message}.dispatchEvent(new Event('input', { bubbles: true }))`,
+  )
+  await until(`${message}.form.querySelector('button[aria-label="send"]')?.disabled === false`)
   await read(`window.__say = undefined; ${ceilings}[1].querySelector('input').click()`)
   await read(`${ceilings}[1].closest('form').querySelector('button[type="submit"]').click()`)
   await until(`typeof window.__say === 'function'`)
   const answeredWith = await read('JSON.stringify(window.__sent)')
+  const keptWhileRunning = await read(`${message}.value`)
   // What the server keeps on that answer, before its first request (server/build.ts).
   await Bun.write(join(dir, '.apps-builder/plan.json'), JSON.stringify(plan3))
   await Bun.write(join(dir, '.apps-builder/build.json'), JSON.stringify({ ceiling: 10, spent: 0, titles: plan3.steps.map((s) => s.title) }))
@@ -1244,6 +1330,11 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
       chosen === 'Plan · 0 of 3 done · $0.00 of $10' && followed === 'Plan · 0 of 3 done · $1.25 of $10',
     `browser: Artefacts shows $0.00 of $10 after the choice, and the figure follows the spend counter (${answeredWith}, ${chosen} -> ${followed})`,
   )
+  const draftKept = JSON.stringify([keptWhileRunning, await read(`${message}.value`), answeredWith.includes(unsent)])
+  check(
+    draftKept === JSON.stringify([unsent, unsent, false]),
+    `browser: what was typed below the card stays in the composer, unsent, while the answer's turn runs and after it (${draftKept})`,
+  )
   await read(`${chip('Preview')}.click()`)
   await rm(join(dir, '.apps-builder/plan.json'), { force: true })
   await rm(join(dir, '.apps-builder/build.json'), { force: true })
@@ -1258,6 +1349,42 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
     priced === JSON.stringify(['Build it, up to $10 (recommended)', 'Likely cost: about $7 (5 steps, claude-opus-5.5 building at medium; from 34 steps built here).']),
     `browser: the card shows Likely cost, with the recommended ceiling first (${priced})`,
   )
+
+  // ── a look's screenshot, in its row (#114) ─────────────────────────────
+  // A check_app row that looked opens on the picture the server kept for its call: what the builder saw.
+  // One whose picture is not there (gone, or a look from before pictures were kept) says so. Opened while
+  // the turn runs: a row is drawn from its event, and its picture asked for by the call's id.
+  await mkdir(join(dir, '.apps-builder/looks'), { recursive: true })
+  await Bun.write(join(dir, '.apps-builder/looks/look-kept.jpg'), await page.screenshot({ type: 'jpeg', quality: 70 }))
+  await send('make the Greet button pill-shaped')
+  await say(
+    { type: 'tool', id: 'look-kept', name: 'check_app', path: '/ · look', done: true },
+    { type: 'tool', id: 'look-gone', name: 'check_app', path: '/ · mobile · look', done: true },
+  )
+  const lookRow = (label: string) => `[...document.querySelectorAll('#ab-chat li')].find((l) => l.textContent.startsWith(${JSON.stringify(label)}))`
+  const keptRow = lookRow('check app / · look')
+  const goneRow = lookRow('check app / · mobile · look')
+  await until(`!!${keptRow} && !!${goneRow}`, 5000)
+  await read(`${keptRow}.querySelector('button').click()`)
+  const keptShot = `${keptRow}.querySelector('[role="region"] img')`
+  await until(`!!${keptShot} && ${keptShot}.complete && ${keptShot}.naturalWidth > 0`, 5000)
+  const shownShot = await read(
+    `JSON.stringify([${keptRow}.querySelector('button').getAttribute('aria-expanded'), ${keptShot}.naturalWidth > 0, ${keptShot}.getAttribute('src'), ${keptShot}.getBoundingClientRect().width <= ${keptRow}.getBoundingClientRect().width])`,
+  )
+  check(
+    shownShot === JSON.stringify(['true', true, `/api/projects/${slug}/looks/look-kept`, true]),
+    `browser: an expanded check_app row with a look shows its screenshot (${shownShot})`,
+  )
+  await read(`${goneRow}.querySelector('button').click()`)
+  await until(`${goneRow}.textContent.includes('screenshot no longer kept')`, 5000)
+  const goneShot = await read(
+    `JSON.stringify([${goneRow}.querySelector('button').getAttribute('aria-expanded'), ${goneRow}.querySelector('[role="region"]').textContent, !!${goneRow}.querySelector('img')])`,
+  )
+  check(
+    goneShot === '["true","screenshot no longer kept",false]',
+    `browser: a row whose picture is no longer there says screenshot no longer kept (${goneShot})`,
+  )
+  await end()
 
   // ── the credit left on OpenRouter, less than a message may spend (#109) ─
   // $1.37 left, and the project at the house's $2 a message: a line above the composer names both,
@@ -1367,4 +1494,52 @@ async function run(browser: Browser, url: string, check: Check, headers: Record<
   const unknownLine = await read(`JSON.stringify([!!${message}, !!${lowCredit}])`)
   check(unknownLine === '[true,false]', `browser: with the credit unknown, no line above the composer (${unknownLine})`)
   await api(`/api/projects/${slug}`, { method: 'DELETE' })
+
+  // ── the describer the start page proposes (review of the harness stack, 2026-09-26) ──
+  // More › Settings over the start page's draft, the catalog SIGHTED's, loaded first after a reload: the
+  // client keeps the first one it gets. On the house default, which cannot see, the describer is the
+  // house's. A model that can see needs none. One that cannot, picked next, is proposed the house's
+  // describer, not the cheapest model that can see, and the draft keeps it for the create. Back to the
+  // house default, the describer is the house's again and the draft holds none.
+  const looker = ((await (await api('/api/house')).json()) as { defaultLookModel: string }).defaultLookModel
+  await page.reload()
+  await until(`!!${field}`, 10_000)
+  await read(SIGHTED)
+  await read(`${field}.form.querySelector('button').click()`)
+  await until(`!!document.querySelector('textarea[aria-label="what to build"]')`)
+  await read(`${labelled('More')}.click()`)
+  await until(`!!document.querySelector('dialog[open] h2')`)
+  await read(`${labelled('Settings')}.click()`)
+  const changeModel = `[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent === 'Change model')`
+  await until(`!!${changeModel}`, 10_000)
+  /** [the describer's line: its id and its note, [] for none set, null with no such section; the draft's model and describer]. */
+  const described = `JSON.stringify([
+    ((s) => !s ? null : [...(s.querySelector('.font-mono')?.parentElement.children ?? [])].slice(0, 2).map((n) => n.textContent))(
+      [...document.querySelectorAll('dialog[open] section')].find((s) => s.querySelector('h3')?.textContent === 'Screenshot describer')),
+    ((d) => [d.model ?? null, d.lookModel ?? null])(JSON.parse(localStorage.getItem('ab-start-settings') ?? '{}')),
+  ])`
+  const row = (id: string) => `[...document.querySelectorAll('dialog[open] li button')].find((b) => b.querySelector('.font-mono')?.textContent === ${JSON.stringify(id)})`
+  const pickModel = async (id: string) => {
+    await read(`${changeModel}.click()`)
+    await until(`!!${row(id)}`)
+    await read(`${row(id)}.click()`)
+  }
+  const atHouse = JSON.stringify([[looker, '(house default)'], [null, null]])
+  await until(`${described} === ${JSON.stringify(atHouse)}`, 5000)
+  const startedAt = await read(described)
+  await pickModel('check/cheapest-that-sees')
+  await until(`JSON.parse(${described})[1][0] === 'check/cheapest-that-sees'`)
+  const sees = await read(described)
+  await pickModel('check/text-only')
+  await until(`JSON.parse(${described})[1][0] === 'check/text-only'`)
+  const proposed = await read(described)
+  await read(`[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.startsWith('Back to the house default')).click()`)
+  await until(`JSON.parse(${described})[1][0] === null`)
+  const backAtHouse = await read(described)
+  check(
+    startedAt === atHouse && sees === JSON.stringify([null, ['check/cheapest-that-sees', null]]) &&
+      proposed === JSON.stringify([[looker, '(proposed)'], ['check/text-only', looker]]) && backAtHouse === atHouse,
+    `browser: on the start page, a model that cannot see is proposed the house describer, ${looker}, not the cheapest that sees, and back to the house default the draft holds none (${startedAt} -> ${sees} -> ${proposed} -> ${backAtHouse})`,
+  )
+  await read(`document.querySelector('dialog[open] button[aria-label="close"]').click()`)
 }

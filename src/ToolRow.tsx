@@ -6,12 +6,21 @@ import { useDisclosure } from './hooks'
 import { ChevronIcon } from './icons'
 
 /** `write_file` on `src/Home.tsx` → "write file" in words and the path in monospace: the path is
- *  the part that is code, and the only part a reader scans the list for. */
+ *  the part that is code, and the only part a reader scans the list for. A write that changed
+ *  nothing (`refused`: the plan waits for the person, say) has its path faded and says refused
+ *  after it, so it does not read as a file that changed; why reaches only the model. */
 export function ToolRow({ tool }: { tool: Tool }) {
   return (
     <>
       <span className="opacity-60">{tool.name.replace(/_/g, ' ')}</span>
-      {tool.detail && <span className="font-mono"> {tool.detail}</span>}
+      {tool.detail && <span className={`font-mono ${tool.refused ? 'opacity-60' : ''}`}> {tool.detail}</span>}
+      {/* Held together: a long path wraps before the dot, not between it and its word. */}
+      {tool.refused && (
+        <>
+          {' '}
+          <span className="whitespace-nowrap text-amber-700 dark:text-amber-400">· refused</span>
+        </>
+      )}
     </>
   )
 }
@@ -87,6 +96,46 @@ export const WriteRow = memo(function WriteRow({
                 <DiffLines lines={diff.lines} />
               </div>
             </>
+          ))}
+      </div>
+    </div>
+  )
+})
+
+/**
+ * A check_app row that looked, opening under itself on the screenshot: what the builder saw, or what its
+ * describer did, so the person judges what was judged. Loaded when first opened, from what the server kept
+ * (GET /looks/:id); a picture that is not there says so, and is asked for again on the next open.
+ */
+export const LookRow = memo(function LookRow({ slug, tool, settle }: { slug: string; tool: Tool; settle: () => void }) {
+  const [shot, setShot] = useState<'loading' | 'shown' | 'gone'>('loading')
+  const { open, wrapProps, buttonProps, regionProps } = useDisclosure(
+    settle,
+    () => shot === 'gone' && setShot('loading'),
+    shot,
+  )
+  return (
+    <div {...wrapProps} className="scroll-mb-8">
+      <button {...buttonProps} className="flex w-full items-center gap-2 text-left hover:[&>svg]:opacity-100">
+        <span className="min-w-0 flex-1 wrap-anywhere">
+          <ToolRow tool={tool} />
+        </span>
+        <ChevronIcon
+          className={`size-3.5 shrink-0 opacity-50 transition-transform motion-reduce:transition-none ${open ? 'rotate-180' : ''}`}
+        />
+      </button>
+      <div {...regionProps} className="mt-1.5 mb-1">
+        {open &&
+          (shot === 'gone' ? (
+            <p className="text-xs opacity-60">screenshot no longer kept</p>
+          ) : (
+            <img
+              src={`/api/projects/${slug}/looks/${encodeURIComponent(tool.id)}`}
+              alt="The screenshot this check looked at"
+              onLoad={() => setShot('shown')}
+              onError={() => setShot('gone')}
+              className="block h-auto max-h-[min(60dvh,36rem)] w-auto max-w-full rounded-lg border border-current/10"
+            />
           ))}
       </div>
     </div>

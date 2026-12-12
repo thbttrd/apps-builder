@@ -7,14 +7,18 @@
  *
  *   bun run check      (the build, then test/, then this)
  */
-import { rm, stat } from 'node:fs/promises'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { connect } from 'node:net'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { crc32, deflateSync } from 'node:zlib'
 import { chromium } from 'playwright-core'
 import { smoke } from './browser-smoke'
 import type { VersionInfo } from '../server/version'
 import { tools } from '../server/tools'
-import { checkApp } from '../server/pilot'
+import { LOOK_MARGIN, type Look, VIEWPORTS, checkApp, getBrowser, sheetLayout } from '../server/pilot'
+import { lookFor, lookPath, withLooks } from '../server/looks'
+import { copyFile } from '../server/assets'
 import { type Changes, checkpoint, noteOutsideEdits } from '../server/git'
 import { refused } from '../server/origin'
 import { TRACE, trace } from '../server/trace'
@@ -24,8 +28,79 @@ import { CSP, checkDesign } from '../server/design-check'
 import { chromePath } from '../server/shots'
 import { GLM_CHAT, GOOD, SECTIONS, briefL, lit, repaint } from '../test/fixtures'
 
-const PORT = 8897
-const PREVIEW_PORT = 8898
+/** The smallest glTF binary with a mesh: one triangle, as copy_file's check brings in and GLTFLoader loads. */
+const TRIANGLE_GLB = (() => {
+  const json = new TextEncoder().encode(
+    JSON.stringify({
+      asset: { version: '2.0' },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ mesh: 0 }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] }],
+      bufferViews: [{ buffer: 0, byteLength: 36 }],
+      buffers: [{ byteLength: 36 }],
+    }).padEnd(Math.ceil(200 / 4) * 4, ' '),
+  )
+  const padded = new Uint8Array(Math.ceil(json.length / 4) * 4).fill(0x20)
+  padded.set(json)
+  const bin = new Uint8Array(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer)
+  const out = new Uint8Array(12 + 8 + padded.length + 8 + bin.length)
+  const view = new DataView(out.buffer)
+  view.setUint32(0, 0x46546c67, true) // glTF
+  view.setUint32(4, 2, true)
+  view.setUint32(8, out.length, true)
+  view.setUint32(12, padded.length, true)
+  view.setUint32(16, 0x4e4f534a, true) // JSON
+  out.set(padded, 20)
+  view.setUint32(20 + padded.length, bin.length, true)
+  view.setUint32(24 + padded.length, 0x004e4942, true) // BIN
+  out.set(bin, 28 + padded.length)
+  return out
+})()
+
+/** A 4x4 PNG of one orange, made here: the image the browser smoke sees in the Code pane. */
+const SWATCH_PNG = (() => {
+  const chunk = (type: string, data: Uint8Array) => {
+    const body = new Uint8Array([...new TextEncoder().encode(type), ...data])
+    const out = new Uint8Array(12 + data.length)
+    const view = new DataView(out.buffer)
+    view.setUint32(0, data.length)
+    out.set(body, 4)
+    view.setUint32(8 + data.length, crc32(body))
+    return out
+  }
+  const header = new Uint8Array(13)
+  new DataView(header.buffer).setUint32(0, 4)
+  new DataView(header.buffer).setUint32(4, 4)
+  header.set([8, 2, 0, 0, 0], 8) // 8 bits, RGB
+  const rows = new Uint8Array(4 * (1 + 4 * 3))
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) rows.set([0xf9, 0x73, 0x16], y * 13 + 1 + x * 3)
+  return new Uint8Array([
+    ...[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+    ...chunk('IHDR', header),
+    ...chunk('IDAT', deflateSync(rows)),
+    ...chunk('IEND', new Uint8Array()),
+  ])
+})()
+
+/**
+ * `n` ports free on loopback at this moment, all different: held together while they are read, released
+ * for the server to take. The way the browser's CDP port is picked below.
+ */
+function freePorts(n: number): number[] {
+  const held = Array.from({ length: n }, () => Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } }))
+  const ports = held.map((l) => l.port)
+  for (const l of held) l.stop(true)
+  return ports
+}
+// This run's own two ports, so that two worktrees run the suite at once (#105). They were 8897 and 8898,
+// and the second run to reach them stopped there, after its 80 s of unit tests. Free ones also keep the
+// suite off a port something else answers on: on 8797/8798 that was the live dev instance, and the suite
+// created, renamed and deleted its projects (the design log, the smoke that had skipped every run). What is
+// left of that risk, a port taken between this line and the server's bind, stops the run at "api up":
+// the server spawned below dies on a port it cannot have, and that check wants it alive.
+const [PORT, PREVIEW_PORT] = freePorts(2) as [number, number]
 const SECRET = 'check-secret'
 const ORIGIN = 'check-origin'
 const PROJECTS = join(import.meta.dir, '..', '.check-projects')
@@ -42,20 +117,66 @@ globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
   return bare(input, { ...init, headers })
 }) as typeof fetch
 
+/** A JPEG's width and height, from its first frame header (SOF0 to SOF15, without DHT, JPG and DAC), as `w×h`. */
+function jpegSize(b: Uint8Array): string {
+  for (let i = 2; i + 9 < b.length; ) {
+    if (b[i] !== 0xff) return '?'
+    const marker = b[i + 1]!
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+      return `${(b[i + 7]! << 8) | b[i + 8]!}×${(b[i + 5]! << 8) | b[i + 6]!}`
+    }
+    i += 2 + ((b[i + 2]! << 8) | b[i + 3]!)
+  }
+  return '?'
+}
+
 let failures = 0
 function check(ok: boolean, what: string) {
   console.log(`${ok ? '  ok  ' : ' FAIL '} ${what}`)
   if (!ok) failures++
 }
 
-// Refuse a port something already answers on: the API spawned below would die on it unnoticed,
-// and every check would run against whatever answered instead. On 8797/8798 that was the live
-// dev instance, and the suite created, renamed and deleted its projects (the design log, the smoke
-// that had skipped every run).
-for (const port of [PORT, PREVIEW_PORT]) {
-  if (await bare(`http://127.0.0.1:${port}/`).then(() => true, () => false)) {
-    console.error(`port ${port} already answers: stop whatever holds it (a leftover check run?) and run again`)
-    process.exit(1)
+/**
+ * `fn` with pilot.ts's check_app in a headless shell with no WebGL: started as staging's browser pod starts it
+ * today (thbttrd/the cluster's GitOps repo#52), with the suite's flags and without --enable-unsafe-swiftshader. pilot.ts keeps
+ * one browser and connects again once it is gone: it is disconnected, pointed at this one, and back after.
+ */
+async function withoutWebgl<T>(fn: () => Promise<T>): Promise<T> {
+  const cdp = `http://127.0.0.1:${freePorts(1)[0]}`
+  const profile = await mkdtemp(join(tmpdir(), 'ab-check-nogl-'))
+  const chrome = Bun.spawn(
+    [chromePath() ?? 'chromium', `--remote-debugging-port=${new URL(cdp).port}`, '--remote-debugging-address=127.0.0.1', '--no-sandbox', '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${profile}`],
+    { stdout: 'ignore', stderr: 'ignore' },
+  )
+  try {
+    for (let i = 0; i < 100 && !(await bare(`${cdp}/json/version`).then((r) => r.ok, () => false)); i++) await Bun.sleep(100)
+    await (await getBrowser()).close()
+    process.env.AB_BROWSER_CDP = cdp
+    return await fn()
+  } finally {
+    await getBrowser().then((b) => b.close(), () => {})
+    process.env.AB_BROWSER_CDP = CDP
+    chrome.kill()
+    await chrome.exited
+    await rm(profile, { recursive: true, force: true })
+  }
+}
+
+/** The colour at the middle of a JPEG, decoded by the suite's browser. */
+async function centreOf(jpeg: Uint8Array): Promise<number[]> {
+  const page = await (await getBrowser()).newPage()
+  try {
+    return await page.evaluate(async (b64) => {
+      const img = new Image()
+      img.src = `data:image/jpeg;base64,${b64}`
+      await img.decode()
+      const canvas = new OffscreenCanvas(img.width, img.height)
+      const ctx = canvas.getContext('2d')!
+      ctx.drawImage(img, 0, 0)
+      return [...ctx.getImageData(img.width >> 1, img.height >> 1, 1, 1).data.slice(0, 3)]
+    }, Buffer.from(jpeg).toString('base64'))
+  } finally {
+    await page.close()
   }
 }
 
@@ -74,12 +195,13 @@ if (Bun.spawnSync(['podman', 'image', 'exists', PREVIEW_IMAGE]).exitCode !== 0) 
 // A browser of its own, reached over CDP as the cluster's apps-builder reaches its browser container
 // (AB_BROWSER_CDP): the server runs with a HOME that has no chromium, so its check_app and screenshots
 // work only through this one. The suite's own in-process check_app goes through it too.
-const cdpPort = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } })
-const CDP = `http://127.0.0.1:${cdpPort.port}`
-cdpPort.stop(true)
+const CDP = `http://127.0.0.1:${freePorts(1)[0]}`
 const browserProfile = join(import.meta.dir, '..', '.check-browser')
+// --enable-unsafe-swiftshader is what gives it WebGL, in software: Playwright's launch adds it, as pilot.ts's on
+// dev; a headless shell started without it has none, as staging's browser pod is started today (the design log,
+// *check_app says whether WebGL drew*). withoutWebgl() below starts one that way.
 const cdpBrowser = Bun.spawn(
-  [chromePath() ?? 'chromium', `--remote-debugging-port=${new URL(CDP).port}`, '--remote-debugging-address=127.0.0.1', '--no-sandbox', '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${browserProfile}`],
+  [chromePath() ?? 'chromium', `--remote-debugging-port=${new URL(CDP).port}`, '--remote-debugging-address=127.0.0.1', '--no-sandbox', '--disable-gpu', '--enable-unsafe-swiftshader', '--hide-scrollbars', `--user-data-dir=${browserProfile}`],
   { stdout: 'ignore', stderr: 'ignore' },
 )
 for (let i = 0; i < 100 && !(await bare(`${CDP}/json/version`).then((r) => r.ok, () => false)); i++) await Bun.sleep(100)
@@ -1071,6 +1193,91 @@ export default {
     check((await checkApp(appDir, appBase, '/', v)).includes('no errors'), `check_app: the scaffold is clean at ${v} too`)
   }
 
+  // three.js is in the template (#115): a page imports it and an addon by its path under three/addons/,
+  // as the prompt shows. The pod has no node_modules of its own, so vite serves both from the image's,
+  // and the check's browser draws WebGL in software (dc0's does; staging's has none yet: #113, #133).
+  const revision = JSON.parse(await Bun.file(join(import.meta.dir, '..', 'template', 'package.json')).text()).dependencies.three.split('.')[1]
+  await Bun.write(
+    join(appDir, 'src/Home.tsx'),
+    "import { useEffect, useRef } from 'react'\n" +
+      "import * as THREE from 'three'\n" +
+      "import { OrbitControls } from 'three/addons/controls/OrbitControls.js'\n" +
+      'export default function Home() {\n' +
+      '  const canvas = useRef<HTMLCanvasElement>(null)\n' +
+      '  useEffect(() => {\n' +
+      '    const renderer = new THREE.WebGLRenderer({ canvas: canvas.current! })\n' +
+      '    const scene = new THREE.Scene()\n' +
+      '    const camera = new THREE.PerspectiveCamera(50, 2, 0.1, 100)\n' +
+      '    camera.position.z = 4\n' +
+      '    scene.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshNormalMaterial()))\n' +
+      '    const controls = new OrbitControls(camera, renderer.domElement)\n' +
+      '    let frame = 0\n' +
+      '    const draw = () => { controls.update(); renderer.render(scene, camera); frame = requestAnimationFrame(draw) }\n' +
+      '    draw()\n' +
+      '    return () => { cancelAnimationFrame(frame); controls.dispose(); renderer.dispose() }\n' +
+      '  }, [])\n' +
+      '  return <main><h1>Scene r{THREE.REVISION}</h1><canvas ref={canvas} aria-label="scene" className="h-96 w-full" /></main>\n' +
+      '}\n',
+  )
+  const scene = await checkApp(appDir, appBase)
+  check(
+    scene.includes('typecheck: clean') && scene.includes('no errors'),
+    `check_app: a page importing three and OrbitControls reports no error${scene.includes('no errors') ? '' : ` -> ${scene.slice(0, 600)}`}`,
+  )
+  check(scene.includes(`heading "Scene r${revision}"`), `check_app: and three.js r${revision} ran in the page`)
+  const homeJs = await (await bare(`${appBase}/src/Home.tsx`)).text()
+  const deps = [...homeJs.matchAll(/\bimport\s[^'"]*["']([^"']*three[^"']*)["']/g)].map((m) => m[1]!)
+  const depStatus = await Promise.all(deps.map(async (u) => `${u.split('?')[0]} ${(await bare(new URL(u, appBase))).status}`))
+  check(
+    deps.length === 2 && depStatus.every((s) => s.endsWith(' 200')),
+    `vite serves three and its addon from the image's packages -> ${depStatus.join(', ') || 'no import of three in /src/Home.tsx'}`,
+  )
+
+  // copy_file (#115): a GLB brought into public/ from an upstream (local, the private-address rule let
+  // through for 127.0.0.1 alone, as the relay's checks do), pushed to the pod, served by vite at its path,
+  // and loaded by the page with GLTFLoader. And a PNG, which the browser smoke shows in the Code pane.
+  const assetsUp = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    fetch: (req) =>
+      new URL(req.url).pathname === '/triangle.glb'
+        ? new Response(TRIANGLE_GLB, { headers: { 'content-type': 'model/gltf-binary' } })
+        : new Response(SWATCH_PNG, { headers: { 'content-type': 'image/png' } }),
+  })
+  const fromUp = { isPrivate: (ip: string) => ip.replace(/^\[|\]$/g, '') !== '127.0.0.1', plainHttp: true }
+  const copiedGlb = await copyFile(appDir, { url: `http://127.0.0.1:${assetsUp.port}/triangle.glb`, path: 'public/models/triangle.glb', licence: 'CC0', source: 'https://example.com/triangle' }, fromUp)
+  const copiedPng = await copyFile(appDir, { url: `http://127.0.0.1:${assetsUp.port}/swatch.png`, path: 'public/images/swatch.png', licence: 'CC0', source: 'https://example.com/swatch' }, fromUp)
+  assetsUp.stop(true)
+  check('copied' in copiedGlb && 'copied' in copiedPng, `copy_file: a GLB and a PNG copied into public/ -> ${JSON.stringify([copiedGlb, copiedPng])}`)
+  let servedGlb = new Uint8Array()
+  for (let i = 0; i < 50 && !Buffer.from(servedGlb).equals(Buffer.from(TRIANGLE_GLB)); i++) {
+    servedGlb = new Uint8Array(await (await bare(`${appBase}/models/triangle.glb`)).arrayBuffer())
+    if (!Buffer.from(servedGlb).equals(Buffer.from(TRIANGLE_GLB))) await Bun.sleep(100)
+  }
+  check(Buffer.from(servedGlb).equals(Buffer.from(TRIANGLE_GLB)), `copy_file: the pod has the GLB and vite serves it at /models/triangle.glb, byte for byte -> ${servedGlb.length} bytes`)
+  await Bun.write(
+    join(appDir, 'src/Home.tsx'),
+    "import { useEffect, useState } from 'react'\n" +
+      "import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'\n" +
+      'export default function Home() {\n' +
+      "  const [said, say] = useState('Loading')\n" +
+      '  useEffect(() => {\n' +
+      "    new GLTFLoader().load('/models/triangle.glb', (gltf) => {\n" +
+      '      let meshes = 0\n' +
+      '      gltf.scene.traverse((o) => { if ((o as { isMesh?: boolean }).isMesh) meshes++ })\n' +
+      '      say(`Loaded ${meshes} mesh`)\n' +
+      "    }, undefined, (e) => { console.error('glb', e); say('Failed') })\n" +
+      '  }, [])\n' +
+      '  return <h1>{said}</h1>\n' +
+      '}\n',
+  )
+  let loaded = ''
+  for (let i = 0; i < 3 && !loaded.includes('heading "Loaded 1 mesh"'); i++) loaded = await checkApp(appDir, appBase)
+  check(
+    loaded.includes('heading "Loaded 1 mesh"') && loaded.includes('no errors') && !loaded.includes('not bugs to fix'),
+    `check_app: the page loads the copied GLB with nothing refused${loaded.includes('Loaded 1 mesh') ? '' : ` -> ${loaded.slice(0, 600)}`}`,
+  )
+
   await Bun.write(
     join(appDir, 'src/Home.tsx'),
     `const DIGITS: Record<string, string[]> = { '1': ['x'] }\n` +
@@ -1161,7 +1368,7 @@ export default {
   check(missed.includes('1 later step(s) not run') && !missed.includes('no errors'), 'check_app: stops there and is not clean')
 
   // look: the picture goes to whatever answers it — a stub here, the model in a turn.
-  let seen: { jpeg: Uint8Array; question: string } | undefined
+  let seen: { jpeg: Uint8Array; question?: string } | undefined
   const looked = await checkApp(appDir, appBase, '/', 'mobile', [], {
     question: 'Is the banner readable?',
     see: async (jpeg, question) => {
@@ -1177,6 +1384,93 @@ export default {
     see: () => Promise.reject(new Error('model has no image input')),
   })
   check(blind.includes('could not look (model has no image input)'), 'check_app look: a failed look is said, not thrown')
+  // A builder that reads images (#114): its look asks nothing and calls no describer; the result names the
+  // picture, kept beside the project under the call's id, and the request after it carries that JPEG, the
+  // viewport's size, inside the result, after the report: the shape OpenRouter carried to Claude and GLM.
+  const described: string[] = []
+  const lookReport = await checkApp(appDir, appBase, '/', 'desktop', [], {
+    see: lookFor(appDir, 'look-live', true, async (_, q) => (described.push(q), 'a describer answered')),
+  })
+  const kept = lookPath(appDir, 'look-live')
+  const keptJpeg = kept && (await Bun.file(kept).exists()) ? await Bun.file(kept).bytes() : new Uint8Array()
+  const [result] = await withLooks(
+    [{ role: 'tool', content: [{ type: 'tool-result', toolCallId: 'look-live', toolName: 'check_app', output: { type: 'text', value: lookReport } }] }],
+    appDir,
+    true,
+  )
+  const output = result?.role === 'tool' && result.content[0]?.type === 'tool-result' ? result.content[0].output : undefined
+  const [words, lookPicture] = output?.type === 'content' ? output.value : []
+  const sentJpeg = lookPicture?.type === 'file' && lookPicture.data.type === 'data' && lookPicture.data.data instanceof Uint8Array ? lookPicture.data.data : new Uint8Array()
+  check(
+    lookReport.endsWith('look:\n[screenshot look-live]') && described.length === 0 && jpegSize(keptJpeg) === '1280×800',
+    `check_app look, on a model that sees: no question, no describer, a 1280×800 JPEG kept under the call's id -> ${JSON.stringify(lookReport.slice(-40))}, ${described.length}, ${jpegSize(keptJpeg)}`,
+  )
+  check(
+    words?.type === 'text' && words.text === lookReport && lookPicture?.type === 'file' && lookPicture.mediaType === 'image/jpeg' && Buffer.from(sentJpeg).equals(Buffer.from(keptJpeg)),
+    `check_app with a look on a live preview returns a JPEG of the viewport beside its report -> ${JSON.stringify(output).slice(0, 160)}`,
+  )
+
+  // An aimed look (#114, contract 2): one element with a margin around it, zoomed, or the page at three sizes on
+  // one sheet. A 120×40 button and a 200×100 canvas, so each picture's size is known; the sheet's labels are
+  // read off its pixels, where sheetLayout puts them.
+  await Bun.write(
+    join(appDir, 'src/Home.tsx'),
+    `export default function Home() {\n  return (\n    <main style={{ padding: 40 }}>\n      <h1>Aim</h1>\n` +
+      `      <button style={{ width: 120, height: 40, background: '#1d4ed8', color: 'white' }}>Greet</button>\n` +
+      `      <canvas width={200} height={100} style={{ display: 'block', marginTop: 24, background: '#f59e0b' }} />\n` +
+      `    </main>\n  )\n}\n`,
+  )
+  const aimedAt: Uint8Array[] = []
+  const aim = (at: Omit<Look, 'see'>) => checkApp(appDir, appBase, '/', 'desktop', [], { ...at, see: async (jpeg) => (aimedAt.push(jpeg), 'seen') })
+  const sizeOf = (b: Uint8Array | undefined) => (b ? jpegSize(b) : '?').split('×').map(Number) as [number, number]
+  const near = ([w, h]: [number, number], ew: number, eh: number, by: number) => Math.abs(w - ew) <= by && Math.abs(h - eh) <= by
+  const atButton = await aim({ target: 'button "Greet"' })
+  const button = sizeOf(aimedAt.at(-1))
+  check(
+    near(button, 120 + 2 * LOOK_MARGIN, 40 + 2 * LOOK_MARGIN, 1) && atButton.includes('look at button "Greet":\nseen'),
+    `a look aimed at button "Greet" returns a picture the button's size plus its margin, not the viewport -> ${button.join('×')}`,
+  )
+  await aim({ target: 'button "Greet"', zoom: 2 })
+  const zoomed = sizeOf(aimedAt.at(-1))
+  check(near(zoomed, 2 * button[0], 2 * button[1], 2), `zoom 2 on it returns a picture twice that size -> ${zoomed.join('×')} for ${button.join('×')}`)
+  await aim({ target: 'canvas' })
+  const canvas = sizeOf(aimedAt.at(-1))
+  check(near(canvas, 200 + 2 * LOOK_MARGIN, 100 + 2 * LOOK_MARGIN, 1), `a bare tag, canvas, aims at the canvas, which the outline does not name -> ${canvas.join('×')}`)
+  const sheetReport = await aim({ viewports: ['desktop', 'mobile', 'tablet'] })
+  const sheet = aimedAt.at(-1) ?? new Uint8Array()
+  const layout = sheetLayout([VIEWPORTS.mobile, VIEWPORTS.tablet, VIEWPORTS.desktop])
+  // In a page of its own: each label's row has text in it, and the sheet's grey between the panels does not.
+  const sheetReader = await (await getBrowser()).newContext()
+  const read = await (await sheetReader.newPage()).evaluate(
+    async ({ src, panels }) => {
+      const img = new Image()
+      img.src = src
+      await img.decode()
+      const c = document.createElement('canvas')
+      c.width = img.width
+      c.height = img.height
+      const g = c.getContext('2d')!
+      g.drawImage(img, 0, 0)
+      const dark = (x: number, y: number, w: number, h: number) =>
+        [...g.getImageData(x, y, w, h).data].filter((_, i, d) => i % 4 === 0 && d[i]! + d[i + 1]! + d[i + 2]! < 240).length
+      return panels.map((p, i) => ({
+        label: dark(p.label.x, p.label.y, p.width, p.label.height),
+        gap: i ? dark(p.x - 12, p.label.y, 8, p.label.height) : 0,
+      }))
+    },
+    { src: `data:image/jpeg;base64,${Buffer.from(sheet).toString('base64')}`, panels: layout.panels },
+  )
+  await sheetReader.close()
+  check(
+    jpegSize(sheet) === `${layout.width}×${layout.height}` && read.every((r) => r.label > 30 && r.gap === 0) &&
+      sheetReport.includes('look at mobile, tablet, desktop:\nseen') && aimedAt.length === 4,
+    `viewports mobile, tablet and desktop return one picture with three labelled panels -> ${jpegSize(sheet)} for ${layout.width}×${layout.height}, ${JSON.stringify(read)}`,
+  )
+  const missedAim = await aim({ target: 'button "Nope"' })
+  check(
+    aimedAt.length === 4 && missedAim.includes('look at button "Nope":\nnothing on the page matches button "Nope" after 5s, so no picture was taken'),
+    `a look aimed at something that does not match says so and returns no picture -> ${JSON.stringify(missedAim.slice(-110))}`,
+  )
 
   // The opposite fault, as a feed reader's first run had it (2026-09-26): a full-width
   // sticky header over a 448px card centred in grey. Right on a phone; on a desktop, a
@@ -1200,6 +1494,80 @@ export default {
   check(lone.includes('class="card"') && !lone.includes('no errors'), 'check_app: naming the box that holds it, and not clean')
   const loneOnPhone = await checkApp(appDir, appBase, '/', 'mobile')
   check(!loneOnPhone.includes('NARROW') && loneOnPhone.includes('no errors'), 'check_app: the same card is right on a phone')
+
+  // WebGL (the design log, *check_app says whether WebGL drew*). On 2026-11-30 staging's check browser had none,
+  // the report did not say so, and the builder spent half a turn on a CPU renderer only the check would see.
+  // A red WebGL2 triangle over the whole window, or the page's own words when it gets no context.
+  await Bun.write(
+    join(appDir, 'src/Home.tsx'),
+    `import { useEffect, useRef, useState } from 'react'\n` +
+      `export default function Home() {\n` +
+      `  const ref = useRef<HTMLCanvasElement>(null)\n` +
+      `  const [none, setNone] = useState(false)\n` +
+      `  useEffect(() => {\n` +
+      `    const gl = ref.current!.getContext('webgl2')\n` +
+      `    if (!gl) return setNone(true)\n` +
+      `    const shader = (type: number, src: string) => {\n` +
+      `      const s = gl.createShader(type)!\n      gl.shaderSource(s, '#version 300 es\\n' + src)\n      gl.compileShader(s)\n      return s\n    }\n` +
+      `    const p = gl.createProgram()\n` +
+      `    gl.attachShader(p, shader(gl.VERTEX_SHADER, 'in vec2 a; void main() { gl_Position = vec4(a, 0, 1); }'))\n` +
+      `    gl.attachShader(p, shader(gl.FRAGMENT_SHADER, 'precision mediump float; out vec4 c; void main() { c = vec4(1, 0, 0, 1); }'))\n` +
+      `    gl.bindAttribLocation(p, 0, 'a')\n    gl.linkProgram(p)\n    gl.useProgram(p)\n` +
+      `    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer())\n` +
+      `    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-0.8, -0.8, 0.8, -0.8, 0, 0.8]), gl.STATIC_DRAW)\n` +
+      `    gl.enableVertexAttribArray(0)\n    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)\n` +
+      `    gl.clearColor(0, 0, 0, 1)\n    gl.clear(gl.COLOR_BUFFER_BIT)\n    gl.drawArrays(gl.TRIANGLES, 0, 3)\n` +
+      `  }, [])\n` +
+      `  return (\n    <div>\n` +
+      `      <h1>Triangle</h1>\n` +
+      `      {none && <p>3D isn't supported in this browser</p>}\n` +
+      `      <canvas ref={ref} width={400} height={400} style={{ position: 'fixed', inset: 0, width: '100%', height: '100%', zIndex: 50 }} />\n` +
+      `    </div>\n  )\n}\n`,
+  )
+  let shot: Uint8Array | undefined
+  const drawn = await checkApp(appDir, appBase, '/', 'desktop', [], {
+    question: 'Is the triangle red?',
+    see: async (jpeg) => {
+      shot = jpeg
+      return 'It is.'
+    },
+  })
+  check(drawn.includes('webgl2: drawn (software renderer in the check: slow here, not for the person)'), 'check_app WebGL: a page drawing a WebGL2 triangle, the report says webgl2 drawn')
+  const [r = 0, g = 255, b = 255] = shot ? await centreOf(shot) : []
+  check(r > 200 && g < 60 && b < 60, `check_app WebGL: and its screenshot has the triangle's red at the canvas's centre -> rgb(${r}, ${g}, ${b})`)
+  check(!drawn.includes('NO WEBGL') && drawn.includes('no errors'), 'check_app WebGL: a context got is not a fault')
+
+  // The same page where getContext('webgl2') returns null: a browser with no WebGL, as staging's is today.
+  const noWebgl = await withoutWebgl(() => checkApp(appDir, appBase))
+  check(
+    noWebgl.includes(
+      "NO WEBGL IN THE CHECK: this check's browser could not create a WebGL2 context. The person's browser can, so this is not a bug in the app. " +
+        'Do not write a fallback renderer to see it here: check the rest of the page and say the 3D view was not checked.',
+    ),
+    'check_app WebGL: a page whose getContext(\'webgl2\') returns null, NO WEBGL IN THE CHECK',
+  )
+  check(!noWebgl.includes('errors:') && noWebgl.includes('no errors'), 'check_app WebGL: and nothing under errors')
+  check(noWebgl.includes("3D isn't supported in this browser") && !noWebgl.includes('drawn'), 'check_app WebGL: the rest of the page is still read, and nothing is said to be drawn')
+
+  // A page that never asks: no line, with a canvas or without one (the scaffold's, above).
+  check(!/webgl/i.test(clean), 'check_app WebGL: a page with no canvas, no WebGL line')
+  await Bun.write(
+    join(appDir, 'src/Home.tsx'),
+    `import { useEffect, useRef } from 'react'\n` +
+      `export default function Home() {\n` +
+      `  const ref = useRef<HTMLCanvasElement>(null)\n` +
+      `  useEffect(() => {\n    ref.current!.getContext('2d')!.fillRect(0, 0, 40, 40)\n` +
+      `    if (location.hash === '#then-webgl') ref.current!.getContext('webgl2')\n  }, [])\n` +
+      `  return <div><h1>Sketch</h1><canvas ref={ref} width={80} height={80} /></div>\n}\n`,
+  )
+  const sketch = await checkApp(appDir, appBase)
+  check(!/webgl/i.test(sketch) && sketch.includes('no errors'), 'check_app WebGL: a page with a 2d canvas, no WebGL line')
+  // That canvas then asked for webgl2: refused by the canvas, not by this browser, which draws it. The app's bug.
+  const taken = await checkApp(appDir, appBase, '/#then-webgl')
+  check(
+    !taken.includes('NO WEBGL') && /errors:\n- getContext\('webgl2'\) returned null, though this browser makes a webgl2 context/.test(taken),
+    'check_app WebGL: a canvas holding a 2d context refuses webgl2, an error in the app and not the check\'s limit',
+  )
 
   await Bun.write(join(appDir, 'src/Home.tsx'), homeSrc)
 
@@ -1609,4 +1977,5 @@ async function post(url: string, body: unknown): Promise<unknown> {
   if (!r.ok) throw new Error(`POST ${url} -> ${r.status} ${await r.text()}`)
   return r.json()
 }
+
 

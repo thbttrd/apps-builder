@@ -105,6 +105,39 @@ test('guards', async () => {
   check((await status(() => restoreSnapshot(SLUG, 'deadbee', 'code+chat'))) === 404, 'a sha from nowhere is a 404')
 })
 
+test('a code-only restore that changes plan.json or spec.json says so in its note, and one that does not says nothing more', async () => {
+  // A project of its own: the spec and a plan, step 1 done, the spec revised, then a turn of code alone.
+  const slug = 'restore-plan'
+  const dir = join(TMP, slug)
+  const put = (p: string, v: unknown) => Bun.write(join(dir, p), JSON.stringify(v))
+  const plan = (status: string) => ({ steps: [{ title: 'Stage', contract: 'c', status }] })
+  await mkdir(dir, { recursive: true })
+  await Bun.write(join(dir, 'package.json'), '{}')
+  await put('.apps-builder/project.json', { usd: 0, turns: 0 })
+  await put('.apps-builder/chat.json', [{ role: 'user', content: 'hello' }])
+  await Bun.spawn(['git', 'init', '-q'], { cwd: dir }).exited
+  const turnOf = async (n: number, files: Record<string, unknown>) => {
+    for (const [p, v] of Object.entries({ ...files, 'src/Home.tsx': `turn ${n}` })) await put(p, v)
+    return checkpoint(dir, `turn ${n}`)
+  }
+  const planned = await turnOf(1, { '.apps-builder/spec.json': 'v1', '.apps-builder/plan.json': plan('pending') })
+  const built = await turnOf(2, { '.apps-builder/plan.json': plan('done') })
+  const revised = await turnOf(3, { '.apps-builder/spec.json': 'v2' })
+  await turnOf(4, {})
+  // What each restore's note says after the files' two sentences.
+  const noteAfter = async (sha: string | null) => {
+    await restoreSnapshot(slug, sha!, 'code')
+    const messages = JSON.parse(await Bun.file(join(dir, '.apps-builder/chat.json')).text()) as { content: string }[]
+    return String(messages.at(-1)?.content).split('before assuming what they contain.')[1]?.trim()
+  }
+  // Code alone, then both files back, then the plan alone.
+  const said = [await noteAfter(revised), await noteAfter(planned), await noteAfter(built)]
+  check(
+    said[0] === '' && /^The plan and the spec went back/.test(said[1] ?? '') && /^The plan went back/.test(said[2] ?? ''),
+    `restore note: nothing more for code alone, the plan and the spec when both went back, the plan alone when only it did -> ${JSON.stringify(said)}`,
+  )
+})
+
 test("a restore to before the approval leaves no ceiling, one to mid-build brings back the build's spend as it was at that version, and the project's spend tally rewinds in neither", async () => {
   // A project of its own: a plan, then its approval with a $5 ceiling, then two turns of the build.
   const dir = join(TMP, 'restore-build')

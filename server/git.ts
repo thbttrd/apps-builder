@@ -14,7 +14,9 @@ import {
   HttpError,
   META,
   META_DIR,
+  PLAN_FILE,
   SKIP,
+  SPEC_FILE,
   TURN,
   framesDir,
   isMeta,
@@ -24,6 +26,7 @@ import {
   writeJson,
 } from './project'
 import { TRACE } from './trace'
+import { LOOKS } from './looks'
 
 /** Enough history to scroll, few enough that the listing is one cheap git call. */
 const HISTORY_LIMIT = 100
@@ -201,9 +204,10 @@ export async function listSnapshots(slug: string): Promise<Timeline> {
 /**
  * One file a version changed, drawn as a write row in the chat draws one (shared/diff.ts): the
  * changed lines and three around each run of them, `null` between two runs. A binary file has no
- * lines and no counts; a file past DRAW_MAX has its counts and no lines.
+ * lines and no counts, and its size in bytes (the size it had, for one deleted); a file past
+ * DRAW_MAX has its counts and no lines.
  */
-export type FileChange = Edit & { status: 'new' | 'deleted' | 'changed'; binary?: true; large?: true }
+export type FileChange = Edit & { status: 'new' | 'deleted' | 'changed'; binary?: true; size?: number; large?: true }
 
 /**
  * GET /changes: what the newest version changed, file by file, in git's order; or what the version
@@ -287,21 +291,29 @@ async function changesBetween(dir: string, from: string, to: string): Promise<Fi
   ])
   // The raw entries first, a header then a path each, then the counts, one entry a file.
   const fields = stat.split('\0')
-  const raw: { status: string; path: string }[] = []
+  // ":<mode> <mode> <sha before> <sha after> <status>": the blob a binary file's size is read from.
+  const raw: { status: string; path: string; blob: string }[] = []
   let i = 0
-  for (; fields[i]?.startsWith(':'); i += 2) raw.push({ status: fields[i]!.slice(-1), path: fields[i + 1]! })
+  for (; fields[i]?.startsWith(':'); i += 2) {
+    const [, , before = '', after = '', status = ''] = fields[i]!.split(' ')
+    raw.push({ status, path: fields[i + 1]!, blob: status === 'D' ? before : after })
+  }
   const counts = fields.slice(i, i + raw.length).map((f) => f.split('\t'))
   const sections = patch.split(/^diff --git /m).slice(1)
-  return raw.map(({ status, path }, k) => {
+  return Promise.all(raw.map(async ({ status, path, blob }, k) => {
     const [plus = '-', minus = '-'] = counts[k] ?? []
     const change = { path, status: status === 'A' ? 'new' : status === 'D' ? 'deleted' : 'changed' } as const
-    // numstat's "-" for both: git's own binary test, a NUL in the first 8 KB, as GET /file's.
-    if (plus === '-') return { ...change, added: 0, removed: 0, lines: [], binary: true }
+    // numstat's "-" for both: git's own binary test, a NUL in the first 8 KB, as GET /file's. Its
+    // size instead of a diff: a model brought in by copy_file is listed as added, 2.4 MB.
+    if (plus === '-') {
+      const size = Number((await capture(['git', 'cat-file', '-s', blob], dir).catch(() => '')).trim())
+      return { ...change, added: 0, removed: 0, lines: [], binary: true as const, ...(size > 0 && { size }) }
+    }
     const added = Number(plus)
     const removed = Number(minus)
-    if (added + removed > DRAW_MAX) return { ...change, added, removed, lines: [], large: true }
+    if (added + removed > DRAW_MAX) return { ...change, added, removed, lines: [], large: true as const }
     return { ...change, added, removed, lines: hunks(sections[k] ?? '') }
-  })
+  }))
 }
 
 /**
@@ -427,9 +439,34 @@ async function noteRestore(dir: string, sha: string, subject: string): Promise<v
     role: 'user',
     content:
       `⟲ The project files were restored to "${subject}" (${sha}). Anything written after ` +
-      `that point is no longer on disk — read the files before assuming what they contain.`,
+      `that point is no longer on disk — read the files before assuming what they contain.` +
+      (await wentBack(dir)),
   })
   await writeJson(path, messages)
+}
+
+/**
+ * The plan and the spec are files a restore rolls back too, and the model cannot read them
+ * (sourcePath refuses .apps-builder/): it knows them from its own update_plan and save_spec calls,
+ * the newest of which the restore may just have undone. Unsaid, the gate judged the next
+ * update_plan against a plan the model did not remember, and could answer "a step just finished"
+ * to a step it had finished before the restore (the harness review, 2026-09-26). So the note says
+ * which went back, in one sentence, and nothing when neither did. Read once read-tree has run:
+ * the work tree is the snapshot's, HEAD still the version left. Never throws: the files are
+ * already rewritten, and the restore must still reach its commit.
+ */
+async function wentBack(dir: string): Promise<string> {
+  const changed = await capture(['git', 'diff', '--name-only', 'HEAD', '--', PLAN_FILE, SPEC_FILE], dir)
+    .then((s) => s.split('\n'))
+    .catch((): string[] => [])
+  const plan = changed.includes(PLAN_FILE)
+  const spec = changed.includes(SPEC_FILE)
+  // "(none, if you had not yet)": a restore to before the first update_plan leaves no plan at all.
+  if (plan && spec)
+    return ' The plan and the spec went back with them: both are as you had saved them by that point (none, if you had not yet), not as you saved them since.'
+  if (plan || spec)
+    return ` The ${plan ? 'plan' : 'spec'} went back with them: it is as you had saved it by that point (none, if you had not yet), not as you saved it since.`
+  return ''
 }
 
 // ── the archive ─────────────────────────────────────────────────────────────
@@ -440,7 +477,7 @@ async function noteRestore(dir: string, sha: string, subject: string): Promise<v
  *
  * A clone, not the directory: HEAD is the last finished version, so what a running turn has
  * half-written is not in it, nor anything git leaves out — node_modules, dist, what the project's
- * .gitignore names (.env, *.db), the trace, the diffs, the pod's spec (UNCOMMITTED). The pictures
+ * .gitignore names (.env, *.db), the trace, the diffs, the looks' screenshots, the pod's spec (UNCOMMITTED). The pictures
  * live outside the project (project.ts, SHOTS). The conversation, the spec and the plan are
  * committed with each version, so they come along. A clone's checkout is clean by construction, and
  * its origin, a path on this machine, is dropped. 409 for a project with no commit to hand out.
@@ -528,8 +565,9 @@ const NOTE_DIFF_MAX = 4000
  * commit lost (43 of 200 checkpoints racing a loop of settings saves); a plain `add -A`
  * committed it — and the trace, which a restore must not rewind (trace.ts), and the pod's
  * spec, rewritten at every start (pod.ts). Nor the diffs, for the trace's reason: a code-only
- * restore keeps the chat, and its rows would lose what they changed. Nor TURN, the newest
- * turn's alone, which a restore empties.
+ * restore keeps the chat, and its rows would lose what they changed. Nor the looks' screenshots
+ * (looks.ts), for the same reason, and because a look adds nothing to the project's history.
+ * Nor TURN, the newest turn's alone, which a restore empties.
  */
 const UNCOMMITTED = [
   '--',
@@ -538,6 +576,7 @@ const UNCOMMITTED = [
   `:(exclude)${TRACE}`,
   `:(exclude)${POD_YAML}`,
   `:(exclude)${DIFFS}`,
+  `:(exclude)${LOOKS}`,
   `:(exclude)${TURN}`,
 ]
 

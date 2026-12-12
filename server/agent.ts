@@ -31,7 +31,7 @@ import {
   takeMessage,
 } from './design'
 import { type Entry, bySlug } from './design-catalog'
-import type { Seer } from './pilot'
+import { type Describer, withLooks } from './looks'
 import { sentWindow } from '../shared/params'
 import { buildEffortOf, catalog } from '../shared/models'
 import { DEFAULT_BUDGET, dollars } from '../shared/settings'
@@ -209,6 +209,10 @@ export async function chat(slug: string, message: string, ask?: string): Promise
   // at the planned effort (More › Harness). Without the catalog, nothing changes.
   const entry = await catalog().then((ms) => ms.find((m) => m.id === model), () => undefined)
   const buildEffort = buildEffortOf(entry, meta.params?.effort, meta.plannedEffort)
+  // check_app's looks go to the model itself when the catalog says it reads images, inside the look's
+  // result (looks.ts); to a describer otherwise, the house model among them. Without the catalog, the
+  // describer: a picture sent to a model that cannot read it is refused by every provider.
+  const sees = entry?.image === true
   // One turn per project, claimed only now that the reads above are done (claim). A second POST
   // that got here first is refused; one that overwrote the claim left this turn unstoppable,
   // and two loops editing the same files.
@@ -298,9 +302,9 @@ export async function chat(slug: string, message: string, ask?: string): Promise
   // one starts, before any of its writes. Never throws, as above.
   await rm(join(dir, TURN), { force: true }).catch(() => {})
 
-  // check_app's `look`: one picture, one question, one separate call (see pilot.ts) to the
-  // describer. It is not a step of this loop, so its cost is not in `steps` — tallied here,
-  // added below.
+  // check_app's `look` on a model that cannot read images: one picture, one question, one separate
+  // call to the describer. It is not a step of this loop, so its cost is not in `steps` — tallied
+  // here, added below. On a model that sees, the picture is in the next step's input, and so is its cost.
   let lookCost = 0
   // Each request's cost, into the project's tally as it lands and out to the chat, so the
   // counter moves with the turn instead of once at its end, and a turn killed mid-way keeps
@@ -320,7 +324,7 @@ export async function chat(slug: string, message: string, ask?: string): Promise
       (e: Error) => console.error(`[agent ${slug}] tally:`, e.message),
     )
   }
-  const see: Seer = async (jpeg, question) => {
+  const see: Describer = async (jpeg, question) => {
     const t = Date.now()
     const line = { kind: 'look', ...run, model: looker, question }
     try {
@@ -385,6 +389,7 @@ export async function chat(slug: string, message: string, ask?: string): Promise
       gate: meta.gate ?? 'step',
       plan,
       see,
+      sees,
       own,
       runs: track.runs,
       design,
@@ -401,10 +406,13 @@ export async function chat(slug: string, message: string, ask?: string): Promise
     stopWhen: [stepCountIs(MAX_STEPS), designSettled(design), heldAgain, ({ steps }) => close.stop(steps.length, spent(steps))],
     // Each request carries the wrap-up once it is told: the SDK builds the next request's messages
     // on this one's, so it is there from the first request after it, and told() leaves it once.
-    prepareStep: ({ messages: out }) => {
+    // And the newest screenshots, inside their looks' results, on a model that reads them (withLooks):
+    // never in chat.json, which keepSteps writes from the steps' own messages, all text.
+    prepareStep: async ({ messages: out }) => {
       const next = pick()
       sent = 'model' in next ? buildEffort : meta.params?.effort
-      return plan.closing ? { ...next, messages: close.told(out) } : next
+      const looked = await withLooks(out, dir, sees)
+      return { ...next, messages: plan.closing ? close.told(looked) : looked }
     },
     onStepEnd: async (step) => {
       // The SDK calls this for exactly the steps it then puts in `result.steps` (ai 7.0.107).

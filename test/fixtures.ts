@@ -248,13 +248,23 @@ export async function scratch(slug: string, files: Record<string, string | objec
  * is answered by `reply`, given its body and how many came before, at $`usd` each; every body is
  * kept. The catalog and the rest are refused, which a turn lives without. Then what the turn left:
  * its events, chat.json, and the trace's lines. A refusal before the stream rejects, as chat() does.
+ *
+ * `models`: the catalog answered with these, in OpenRouter's shape. The first catalog a process reads is
+ * kept for it (shared/models.ts), and bun test runs every file in one process: list only models no other
+ * suite runs a turn on, or its turns change too.
  */
-export async function routed(slug: string, message: string, reply: (body: Sent, n: number) => Answer, { ask, usd = 0.3 }: { ask?: string; usd?: number } = {}) {
+export async function routed(
+  slug: string,
+  message: string,
+  reply: (body: Sent, n: number) => Answer,
+  { ask, usd = 0.3, models }: { ask?: string; usd?: number; models?: object[] } = {},
+) {
   const dir = join(TMP, slug)
   const bodies: Sent[] = []
   const real = globalThis.fetch
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input)
+    if (models && url.endsWith('/api/v1/models')) return Response.json({ data: models })
     if (!url.endsWith('/chat/completions')) return new Response('{"error":{"code":404}}', { status: 404 })
     const body = JSON.parse(String(init?.body)) as Sent
     bodies.push(body)

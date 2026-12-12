@@ -12,6 +12,7 @@ import type { Parked } from './CodeView'
 import FileTree from './FileTree'
 import { type FileBody, type Tree, type Written, api, json } from './api'
 import { useChat, useLatest } from './hooks'
+import { size } from '../shared/labels'
 
 type CodeViewProps = {
   path: string
@@ -41,7 +42,6 @@ const CodeView = lazy(async (): Promise<{ default: ComponentType<CodeViewProps> 
   }
 })
 
-const bytes = (n: number) => (n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`)
 
 /** `s` with `p` in or out — the same set when nothing changes, so React skips the render. */
 function toggled(s: ReadonlySet<string>, p: string, on: boolean): ReadonlySet<string> {
@@ -296,13 +296,13 @@ export default function Files({
             {shown && !shown.binary && (
               <span className="shrink-0 text-sm opacity-45 font-mono">{saving.has(shown.path) ? 'saving…' : '⌘S'}</span>
             )}
-            {shown && <span className="shrink-0 text-sm opacity-45">{bytes(shown.size)}</span>}
+            {shown && <span className="shrink-0 text-sm opacity-45">{size(shown.size)}</span>}
           </div>
         )}
         {!path ? (
           <p className="flex-1 grid place-items-center text-sm opacity-50">select a file</p>
         ) : shown?.binary ? (
-          <p className="flex-1 grid place-items-center text-sm opacity-50">not a text file</p>
+          <BinaryFile slug={slug} file={shown} />
         ) : shown?.content !== undefined ? (
           <Suspense
             fallback={<p className="flex-1 grid place-items-center text-sm opacity-50">…</p>}
@@ -326,6 +326,56 @@ export default function Files({
         <p className="absolute bottom-0 inset-x-0 px-3 py-2 text-sm text-red-500 bg-paper border-t border-current/10">
           {error}
         </p>
+      )}
+    </div>
+  )
+}
+
+/** An address from ASSETS.md as a link, only when it is a web address: the builder wrote the text. */
+function Address({ href }: { href: string }) {
+  if (!/^https?:\/\//i.test(href)) return <>{href}</>
+  return (
+    <a href={href} target="_blank" rel="noreferrer noopener" className="underline decoration-current/30 hover:decoration-current">
+      {href}
+    </a>
+  )
+}
+
+/**
+ * A file that is not text, in place of the editor: an image as the image (GET /raw), its size, and,
+ * when copy_file brought it in, where it came from and under what licence, as ASSETS.md has it.
+ */
+function BinaryFile({ slug, file }: { slug: string; file: FileBody }) {
+  const a = file.asset
+  return (
+    <div data-binary={file.path} className="min-h-0 flex-1 overflow-y-auto p-4 text-sm">
+      {file.image && (
+        <img
+          src={`/api/projects/${slug}/raw?path=${encodeURIComponent(file.path)}`}
+          alt={file.path}
+          className="mb-4 max-h-[60dvh] max-w-full rounded-md border border-current/10 object-contain [image-rendering:pixelated]"
+        />
+      )}
+      <p className="opacity-70">Not a text file, {size(file.size)}</p>
+      {a ? (
+        <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5">
+          <dt className="opacity-50">From</dt>
+          <dd className="wrap-anywhere">
+            <Address href={a.url} />
+          </dd>
+          <dt className="opacity-50">Page</dt>
+          <dd className="wrap-anywhere">
+            <Address href={a.page} />
+          </dd>
+          <dt className="opacity-50">Licence</dt>
+          <dd>{a.licence}</dd>
+          <dt className="opacity-50">Brought in</dt>
+          <dd>{a.date}</dd>
+          <dt className="opacity-50">sha256</dt>
+          <dd className="wrap-anywhere font-mono text-xs">{a.sha256}</dd>
+        </dl>
+      ) : (
+        <p className="mt-2 opacity-50">Not brought in by copy_file: ASSETS.md has no line for it.</p>
       )}
     </div>
   )

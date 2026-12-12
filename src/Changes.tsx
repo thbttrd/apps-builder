@@ -5,6 +5,7 @@ import { type Changes as Version, type FileChange, api } from './api'
 import { ago } from './format'
 import { useChat, useLatest } from './hooks'
 import { ChevronIcon } from './icons'
+import { size } from '../shared/labels'
 
 /** Up to this many files a version's sections start open, so a turn's few read at once; past it,
  *  a first build's dozens start closed, as a list. */
@@ -64,7 +65,12 @@ function Section({ file, open, onToggle, onOpen }: { file: FileChange; open: boo
             {file.path}
           </span>
           <Mark status={file.status} />
-          <Counts added={file.added} removed={file.removed} />
+          {/* A binary file has no lines to count: its size instead, as copy_file's row says it. */}
+          {file.binary && file.size !== undefined ? (
+            <span className="shrink-0 text-xs tabular-nums opacity-60">{size(file.size)}</span>
+          ) : (
+            <Counts added={file.added} removed={file.removed} />
+          )}
         </button>
         {/* Nothing to open of a file that is gone. */}
         {file.status !== 'deleted' && (
@@ -81,7 +87,7 @@ function Section({ file, open, onToggle, onOpen }: { file: FileChange; open: boo
       <div id={`${id}r`} role="region" aria-labelledby={`${id}b`} hidden={!open} className="py-1 font-mono text-xs leading-5">
         {open &&
           (file.binary ? (
-            <p className="px-3 py-1 font-sans text-sm opacity-60">not a text file</p>
+            <p className="px-3 py-1 font-sans text-sm opacity-60">not a text file{file.size !== undefined && `, ${size(file.size)}`}</p>
           ) : file.large ? (
             <p className="px-3 py-1 font-sans text-sm opacity-60">too large to show</p>
           ) : file.lines.length === 0 ? (

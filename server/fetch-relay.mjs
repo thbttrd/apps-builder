@@ -141,7 +141,13 @@ const guarded = (privateAddress) => (hostname, options, callback) => {
 
 /**
  * @typedef {{ status: number, headers: Record<string, string>, body: Buffer }} Relayed
- * @typedef {{ headers?: Record<string, string | undefined>, isPrivate?: (ip: string) => boolean }} Options
+ * @typedef {object} Options
+ * @property {Record<string, string | undefined>} [headers] the browser's, of which FORWARDED go out
+ * @property {(ip: string) => boolean} [isPrivate] for the checks only, whose upstream has to be local
+ * @property {number} [maxBytes] the body's limit, decompressed: MAX_BYTES for the relay, copy_file's own for it
+ * @property {number} [timeoutMs] the whole fetch's, redirects and body included
+ * @property {(status: number, headers: http.IncomingHttpHeaders) => void} [onResponse] told of the answer
+ *   that is not a redirect, before its body is read; what it throws is the fetch's refusal (copy_file's rules)
  */
 
 /** A refusal with the status the browser should see and a sentence the model can act on. */
@@ -150,6 +156,15 @@ export class RelayError extends Error {
   constructor(status, message) {
     super(message)
     this.status = status
+  }
+}
+
+/** A body over the limit, stopped as it passed it; `bytes`, the size the source said, when it said one. */
+export class TooLarge extends RelayError {
+  /** @param {string} message @param {number | null} [bytes] */
+  constructor(message, bytes = null) {
+    super(502, message)
+    this.bytes = bytes
   }
 }
 
@@ -165,15 +180,16 @@ export class RelayError extends Error {
  */
 export async function relayFetch(target, options = {}) {
   const privateAddress = options.isPrivate ?? isPrivate
+  const timeoutMs = options.timeoutMs ?? TIMEOUT_MS
   // One deadline for the whole fetch, redirects and body included: a per-socket idle
   // timeout would let a site that drips a byte every few seconds hold the relay forever.
-  const deadline = AbortSignal.timeout(TIMEOUT_MS)
+  const deadline = AbortSignal.timeout(timeoutMs)
   let url = parseTarget(target)
   for (let hop = 0; ; hop++) {
     if (isIP(url.hostname.replace(/^\[|\]$/g, '')) && privateAddress(url.hostname)) {
       throw new RelayError(403, `${url.hostname} is not on the public internet; the relay only reaches public sites`)
     }
-    const res = await get(url, options.headers ?? {}, privateAddress, deadline)
+    const res = await get(url, options.headers ?? {}, privateAddress, deadline, timeoutMs)
     const location = res.headers.location
     if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && location) {
       res.resume()
@@ -181,7 +197,13 @@ export async function relayFetch(target, options = {}) {
       url = parseTarget(new URL(location, url).href)
       continue
     }
-    const body = await read(res, url)
+    try {
+      options.onResponse?.(res.statusCode ?? 502, res.headers)
+    } catch (e) {
+      res.destroy()
+      throw e
+    }
+    const body = await read(res, url, options.maxBytes ?? MAX_BYTES, timeoutMs)
     const type = res.headers['content-type']
     return {
       status: res.statusCode ?? 502,
@@ -217,9 +239,10 @@ function parseTarget(target) {
  * @param {Record<string, string | undefined>} forwarded
  * @param {(ip: string) => boolean} privateAddress
  * @param {AbortSignal} deadline
+ * @param {number} timeoutMs the deadline's, for the sentence that says it passed
  * @returns {Promise<http.IncomingMessage>}
  */
-function get(url, forwarded, privateAddress, deadline) {
+function get(url, forwarded, privateAddress, deadline, timeoutMs) {
   /** @type {Record<string, string>} */
   const headers = { 'accept-encoding': 'gzip, deflate, br' }
   for (const name of FORWARDED) {
@@ -232,7 +255,7 @@ function get(url, forwarded, privateAddress, deadline) {
       { method: 'GET', headers, lookup: guarded(privateAddress), signal: deadline },
       resolve,
     )
-    req.on('error', (e) => reject(failure(e, url)))
+    req.on('error', (e) => reject(failure(e, url, timeoutMs)))
     req.end()
   })
 }
@@ -241,12 +264,13 @@ function get(url, forwarded, privateAddress, deadline) {
  * What went wrong, as the status the browser gets and a sentence the model can act on.
  * @param {Error} e
  * @param {URL} url
+ * @param {number} timeoutMs
  */
-function failure(e, url) {
+function failure(e, url, timeoutMs) {
   const code = /** @type {NodeJS.ErrnoException} */ (e).code
   if (e instanceof RelayError) return e
   if (e.name === 'AbortError' || e.name === 'TimeoutError' || code === 'ABORT_ERR') {
-    return new RelayError(504, `${url.host} did not answer within ${TIMEOUT_MS / 1000}s`)
+    return new RelayError(504, `${url.host} did not answer within ${timeoutMs / 1000}s`)
   }
   if (code === 'EPRIVATE') return new RelayError(403, `${e.message}; the relay only reaches public sites`)
   if (code === 'ENOTFOUND') return new RelayError(502, `${url.hostname} does not resolve — check the address`)
@@ -254,12 +278,14 @@ function failure(e, url) {
 }
 
 /**
- * The whole body, decompressed, or a refusal once it passes MAX_BYTES.
+ * The whole body, decompressed, or a refusal once it passes `maxBytes`: the connection is dropped there.
  * @param {http.IncomingMessage} res
  * @param {URL} url
+ * @param {number} maxBytes
+ * @param {number} timeoutMs
  * @returns {Promise<Buffer>}
  */
-function read(res, url) {
+function read(res, url, maxBytes, timeoutMs) {
   const encoding = (res.headers['content-encoding'] ?? '').trim().toLowerCase()
   const decoder =
     encoding === 'gzip' || encoding === 'x-gzip'
@@ -281,12 +307,12 @@ function read(res, url) {
     }
     // Both ends: pipe() does not carry the source's errors to the decoder, and a dropped
     // connection or the deadline surfaces on `res` alone.
-    res.on('error', (e) => fail(failure(e, url)))
+    res.on('error', (e) => fail(failure(e, url, timeoutMs)))
     const stream = decoder ? res.pipe(decoder) : res
     if (decoder) decoder.on('error', (e) => fail(new RelayError(502, `${url.host} sent a body that would not decompress: ${e.message}`)))
     stream.on('data', (/** @type {Buffer} */ chunk) => {
       size += chunk.length
-      if (size > MAX_BYTES) fail(new RelayError(502, `the response is larger than ${MAX_BYTES / 1024 / 1024} MB`))
+      if (size > maxBytes) fail(new TooLarge(`the response is larger than ${maxBytes / 1024 / 1024} MB`))
       else chunks.push(chunk)
     })
     stream.on('end', () => resolve(Buffer.concat(chunks)))

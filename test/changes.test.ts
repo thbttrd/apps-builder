@@ -115,6 +115,29 @@ test('a binary file is named and not drawn', async () => {
   check(logo.lines.length === 0 && logo.added === 0 && logo.removed === 0, 'with no lines and no counts')
 })
 
+test('a binary file added shows as added, with its size and no diff', async () => {
+  // A model as copy_file brings one in: a NUL in its first bytes, as a GLB's header has.
+  const model = Uint8Array.from({ length: 300_000 }, (_, i) => i % 251)
+  await write('public/models/chair.glb', model)
+  await write('ASSETS.md', '| public/models/chair.glb |\n')
+  await checkpoint(DIR, 'turn 3: a chair brought in')
+  const c = await versionChanges(DIR, false)
+  const chair = file(c, 'public/models/chair.glb')
+  check(
+    chair?.status === 'new' && chair.binary === true && chair.size === 300_000 && chair.lines.length === 0 && chair.added === 0,
+    `added, its size, no lines -> ${JSON.stringify({ ...chair, lines: chair?.lines.length })}`,
+  )
+  check(file(c, 'ASSETS.md')?.lines.length === 1 && file(c, 'ASSETS.md').size === undefined, 'and a text file beside it is drawn, with no size')
+  // A running turn's, from the work tree; then a deleted one's, the size it had.
+  await write('public/models/chair.glb', model.subarray(0, 1000))
+  check(file(await versionChanges(DIR, true), 'public/models/chair.glb')?.size === 1000, 'a running turn\'s size is the file on disk now')
+  await rm(join(DIR, 'public/models/chair.glb'))
+  await rm(join(DIR, 'ASSETS.md'))
+  await checkpoint(DIR, 'turn 4: the chair deleted')
+  const gone = file(await versionChanges(DIR, false), 'public/models/chair.glb')
+  check(gone?.status === 'deleted' && gone.size === 300_000, `deleted, with the size it had -> ${JSON.stringify(gone)}`)
+})
+
 test(`a file past ${DRAW_MAX} changed lines is counted and not drawn: it says it is too large to show`, async () => {
   await write('bun.lock', lines(DRAW_MAX + 1, 'dep'))
   await write('src/Small.tsx', 'export const small = 1\n')

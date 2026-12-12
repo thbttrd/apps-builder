@@ -15,6 +15,7 @@
  */
 import { appendFile, mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { refused } from '../shared/labels'
 
 export const TRACE = join('.apps-builder', 'trace.jsonl')
 
@@ -47,14 +48,6 @@ function planned(input: unknown): { done?: number; of?: number } {
 
 /** The same for every line of one turn. */
 export type Run = { run: string; turn: number }
-
-/**
- * A tool's answer that said no. ponytail: read off the wording the tools answer with —
- * "Not written…", "Plan not saved…", "no such file…", "path must start with…" — so a refusal
- * worded otherwise (a design example's check) counts as done; add its words here when that
- * matters.
- */
-const refused = (out: unknown) => typeof out === 'string' && /^(Not |Plan not saved|no such file|path must start with)/.test(out)
 
 /**
  * What check_app's report found, by the lines it says them in (pilot.ts). Anchored to those
